@@ -3,6 +3,8 @@
 #include "../SavedCredential/SavedCredentialIpc.h"
 #include "../DesktopApp/DesktopApp.h"
 #include "../Bluetooth/PresenceAuthorization.h"
+#include "../Bluetooth/AsyncOperationWait.h"
+#include "../Bluetooth/ChangeNotification.h"
 #include "../SavedCredential/LastUnlock.h"
 #include "../DesktopApp/UI/MainWindow.h"
 #include "../ConsoleSession.h"
@@ -785,7 +787,7 @@ struct PresenceSessionFixture {
     std::uint64_t now = 10'001;
     std::uint64_t started = 9'000;
     std::uint64_t deadline = 39'000;
-    std::function<void()> onVerify;
+    std::function<void()> onConnect, onVerify;
 
     unlock_windows::system_ble::ConnectionTarget target() const { return current; }
     unlock_windows::system_ble::CommunicationEvidence currentEvidence(
@@ -801,7 +803,7 @@ struct PresenceSessionFixture {
         result.failure = unlock_windows::system_ble::communicationFailure(result, started, now);
         return result;
     }
-    void connect() { refresh(); }
+    void connect() { refresh(); if (onConnect) onConnect(); }
     void refresh() const {
         if (now >= deadline) throw unlock_windows::system_ble::VerificationError(Failure::expired, "Fixture deadline");
         if (proof.failure != Failure::none)
@@ -909,7 +911,7 @@ void testPresenceRenewal() {
         };
         unsigned waits = 0;
         detail::verifyUnlockPresence(session, sampler, session.started, session.deadline, kDefaultThreshold, {},
-            [&] { return session.now; }, [&] { ++waits; session.now += 20; });
+            [&] { return session.now; }, [&] { return [&] { ++waits; session.now += 20; }; });
         require(waits == 0 && sampler.samples->evidence(session.current).sampledAt == session.now,
             "a fresh RSSI sample collected during protected GATT verification survives a revision-only change");
     }
@@ -927,7 +929,7 @@ void testPresenceRenewal() {
             if (scenario != 0 && !delayed) { session.now += 3'001; delayed = true; }
         };
         detail::verifyUnlockPresence(session, sampler, session.started, session.deadline, kDefaultThreshold, {},
-            [&] { return session.now; }, [&] { session.now += 20; });
+            [&] { return session.now; }, [&] { return [&] { session.now += 20; }; });
         require(verifications == (scenario == 2 ? 3u : 2u),
             "both initially stale communication and a slow renewal must permit another verification");
         const auto evidence = detail::collectPresenceEvidence(session, sampler);
@@ -940,7 +942,7 @@ void testPresenceRenewal() {
     const auto rejected = [](auto& session, auto& sampler) {
         try {
             detail::verifyUnlockPresence(session, sampler, session.started, session.deadline, kDefaultThreshold, {},
-                [&] { return session.now; }, [&] { session.now += 20; });
+                [&] { return session.now; }, [&] { return [&] { session.now += 20; }; });
         } catch (const VerificationError& error) { return error.reason; }
         return Failure::none;
     };
@@ -991,8 +993,10 @@ void testPresenceRenewal() {
         };
         detail::verifyUnlockPresence(session, sampler, session.started, session.deadline, kDefaultThreshold, {},
             [&] { return session.now; }, [&] {
-                require(verifications == 1, "missing RSSI cannot trigger communication renewal");
-                ++waits; session.now += 20; sampler.recordSamples = true;
+                return [&] {
+                    require(verifications == 1, "missing RSSI cannot trigger communication renewal");
+                    ++waits; session.now += 20; sampler.recordSamples = true;
+                };
             });
         require(waits == 1 && verifications == 2, "communication renewal waits for a fresh qualifying RSSI sample");
     }
@@ -1004,9 +1008,55 @@ void testPresenceRenewal() {
         session.onVerify = [&] { ++verifications; };
         sampler.afterEvidence = [&] { if (!changed) { ++session.current.address; changed = true; } };
         detail::verifyUnlockPresence(session, sampler, session.started, session.deadline, kDefaultThreshold, {},
-            [&] { return session.now; }, [&] { ++waits; session.now += 20; });
+            [&] { return session.now; }, [&] { return [&] { ++waits; session.now += 20; }; });
         require(waits == 1 && verifications == 1 && sampler.samples->evidence(session.current).target == session.current,
             "a changed address requires a new sample without needless communication renewal");
+    }
+}
+
+void testWarmRequestSampling() {
+    using namespace unlock_windows::system_ble;
+    using winrt::Windows::Devices::Bluetooth::BluetoothAddressType;
+    // Each case begins a new request, not a previously approved result.
+    // Current connect/communication and final checks remain mandatory.
+    for (unsigned scenario = 0; scenario < 5; ++scenario) {
+        PresenceSessionFixture session;
+        PresenceSamplerFixture sampler{session};
+        sampler.recordSamples = false;
+        const auto warmTarget = session.current;
+        unsigned connects = 0, verifications = 0, waits = 0;
+        session.onConnect = [&] {
+            ++connects;
+            require(sampler.samples.has_value(), "the retained scan must be armed during connection verification");
+            const auto sampleAt = scenario == 2 ? session.started - 1 : session.now;
+            const int signal = scenario == 3 ? kDefaultThreshold - 1 : kDefaultThreshold;
+            sampler.samples->record(warmTarget.address, BluetoothAddressType::Random, sampleAt, signal, session.now);
+            if (scenario == 1) ++session.current.address;
+            if (scenario == 4) throw VerificationError(Failure::bondRejected, "fixture current pairing rejected");
+        };
+        session.onVerify = [&] { ++verifications; };
+        Failure failure = Failure::none;
+        try {
+            detail::verifyUnlockPresence(session, sampler, session.started, session.deadline, kDefaultThreshold, {},
+                [&] { return session.now; }, [&] {
+                    return [&] { ++waits; session.now += 20; sampler.recordSamples = true; };
+                }, warmTarget);
+        } catch (const VerificationError& error) { failure = error.reason; }
+        require(connects == 1, "every warm request must perform current connection verification");
+        if (scenario == 4) {
+            require(failure == Failure::bondRejected && verifications == 0, "a warm sample cannot bypass a rejected current bond");
+        } else if (scenario == 3) {
+            require(failure == Failure::rssiTooLow && verifications == 1 && waits == 0, "a fresh weak warm sample rejects");
+        } else {
+            const unsigned expectedWaits = scenario == 0 ? 0u : 1u;
+            require(failure == Failure::none && verifications == 1 && waits == expectedWaits,
+                "only a current fresh warm sample saves the RSSI wait");
+            const auto proof = detail::collectPresenceEvidence(session, sampler);
+            PresenceAuthorization authorization;
+            require(authorization.consume(true, proof, session.started, session.now, session.deadline, kDefaultThreshold) &&
+                !authorization.consume(true, proof, session.started, session.now, session.deadline, kDefaultThreshold),
+                "fresh warm requests still have one-time authorization");
+        }
     }
 }
 
@@ -1118,7 +1168,52 @@ void testConsoleLockState() {
     require(rejects(&info, sizeof(info), 7), "unknown console lock state rejects");
 }
 
+// Real WinRT operation; the worker must still observe Status/GetResults.
+winrt::Windows::Foundation::IAsyncOperation<std::int32_t> asyncWaitFixture(HANDLE release) {
+    if (release) co_await winrt::resume_on_signal(release);
+    co_return 42;
+}
+
+void testAsyncOperationWait() {
+    using winrt::Windows::Foundation::AsyncStatus;
+    using unlock_windows::system_ble::detail::waitWhileStarted;
+    winrt::init_apartment();
+    {
+        auto unexpectedFallback = [] { require(false, "WinRT completion must register"); };
+        auto alreadyDone = asyncWaitFixture(nullptr);
+        waitWhileStarted(alreadyDone, AsyncStatus::Started,
+            [] { require(false, "completed operation must not wait"); }, unexpectedFallback);
+        require(alreadyDone.GetResults() == 42, "synchronous result must be retained");
+
+        winrt::handle release{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+        require(static_cast<bool>(release), "fixture event must be created");
+        auto pending = asyncWaitFixture(release.get());
+        unsigned checks = 0;
+        waitWhileStarted(pending, AsyncStatus::Started, [&] {
+            ++checks;
+            require(checks <= 250, "pending operation must eventually finish");
+            if (checks == 2) require(SetEvent(release.get()) != 0, "release the pending operation");
+        }, unexpectedFallback);
+        require(checks >= 2 && pending.Status() == AsyncStatus::Completed && pending.GetResults() == 42,
+            "while pending, retain periodic checks and handle completion");
+    }
+    winrt::uninit_apartment();
+}
+
+void testChangeNotification() {
+    unlock_windows::system_ble::detail::ChangeNotification change;
+    const auto before = change.generation();
+    change.notify();
+    require(change.generation() != before, "notification must preserve an intervening change");
+    change.wait(before);
+    const auto current = change.generation();
+    change.wait(current);
+    require(change.generation() == current, "heartbeat cannot create a change");
+}
+
 int main() {
+    testAsyncOperationWait();
+    testChangeNotification();
     testBindingSummaryReadback();
     testEndpointSelection();
     testPreparationState();
@@ -1141,6 +1236,7 @@ int main() {
     testCommunicationStateAndFreshness();
     testPresenceEvidenceInterleaving();
     testPresenceRenewal();
+    testWarmRequestSampling();
     std::cout << "Saved credential protocol tests passed.\n";
     return EXIT_SUCCESS;
 }

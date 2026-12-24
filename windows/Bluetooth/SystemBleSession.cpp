@@ -3,6 +3,8 @@
 #include <Windows.h>
 #undef GetCurrentTime
 #include "SystemBleSession.h"
+#include "AsyncOperationWait.h"
+#include "ChangeNotification.h"
 #include <winrt/Windows.Devices.Bluetooth.GenericAttributeProfile.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Storage.Streams.h>
@@ -51,6 +53,7 @@ struct Session::State final : std::enable_shared_from_this<State> {
     std::function<void(const std::string&)> reporter;
     mutable std::mutex reportMutex;
     mutable std::mutex mutex;
+    detail::ChangeNotification stateChanged;
     CommunicationEvidence proof;
     Failure transportFailure = Failure::none;
     const char* failureDetail = "BLE evidence invalidated";
@@ -102,6 +105,7 @@ struct Session::State final : std::enable_shared_from_this<State> {
             transportFailure = reason;
             failureDetail = detail;
             if (requestActive && proof.failure == Failure::none) proof.failure = reason;
+            stateChanged.notify();
         }
     }
 
@@ -122,7 +126,7 @@ struct Session::State final : std::enable_shared_from_this<State> {
         const auto at = GetTickCount64();
         report(std::string("BEGIN ") + name);
         bool cancelled = false;
-        while (operation.Status() == AsyncStatus::Started) {
+        detail::waitWhileStarted(operation, AsyncStatus::Started, [&] {
             if (!cancelled) {
                 try { check(name); }
                 catch (...) {
@@ -131,8 +135,7 @@ struct Session::State final : std::enable_shared_from_this<State> {
                     catch (...) { OutputDebugStringW(L"BLE operation cancellation failed; waiting for the pending operation to end\n"); }
                 }
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        }
+        }, [] { OutputDebugStringW(L"BLE completion notification unavailable; polling the pending operation\n"); });
         check(name);
         auto result = operation.GetResults();
         report(std::string("END ") + name + " elapsedMs=" + std::to_string(GetTickCount64() - at));
@@ -180,7 +183,7 @@ struct Session::State final : std::enable_shared_from_this<State> {
                 item.Id() == self->endpointId) self->invalidate(Failure::associationInvalid, "DeviceWatcher Removed: bound BLE endpoint removed");
         });
         watch.completed = watch.watcher.EnumerationCompleted(auto_revoke, [weak, ready](const auto&, const auto&) {
-            if (const auto self = weak.lock()) *ready = true;
+            if (const auto self = weak.lock()) { *ready = true; self->stateChanged.notify(); }
         });
         watch.stopped = watch.watcher.Stopped(auto_revoke, [weak](const auto&, const auto&) {
             if (const auto self = weak.lock()) self->invalidate(Failure::associationInvalid, "DeviceWatcher Stopped: BLE pairing monitoring stopped");
@@ -193,7 +196,9 @@ struct Session::State final : std::enable_shared_from_this<State> {
         report("Requested target; BLEId=" + winrt::to_string(endpointId));
         if (!bleWatch.watcher) watchEndpoint();
         auto nextReport = GetTickCount64();
-        while (!bleWatch.ready) {
+        for (;;) {
+            const auto observed = stateChanged.generation();
+            if (bleWatch.ready) break;
             const auto now = GetTickCount64();
             if (now >= nextReport) {
                 report("Watcher BLE status=" + std::to_string(static_cast<int>(bleWatch.watcher.Status())) +
@@ -201,7 +206,7 @@ struct Session::State final : std::enable_shared_from_this<State> {
                 nextReport = now + 1000;
             }
             check("BLE DeviceWatcher initial enumeration");
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            stateChanged.wait(observed);
         }
         report("BLE watcher initial enumeration completed");
         const auto ble = uniqueEndpoint(await(pairedEndpoints(), "paired BLE endpoint enumeration"), hstring(endpointId));
@@ -241,6 +246,7 @@ struct Session::State final : std::enable_shared_from_this<State> {
                         }
                         self->connected = status == BluetoothConnectionStatus::Connected;
                     }
+                    self->stateChanged.notify();
                     self->report("BLE connectionStatus=" + std::to_string(static_cast<int>(status)));
                 } catch (...) { self->invalidate(Failure::connectionLost); }
             }
@@ -272,6 +278,7 @@ struct Session::State final : std::enable_shared_from_this<State> {
                             if (self->requestActive && self->connected) self->proof.failure = Failure::connectionLost;
                         }
                     }
+                    self->stateChanged.notify();
                     self->report("GATT sessionStatus=" + std::to_string(static_cast<int>(status)) +
                         "; error=" + std::to_string(static_cast<int>(args.Error())));
                 } catch (...) { self->invalidate(Failure::connectionLost, "GATT session status callback failed"); }
@@ -377,9 +384,12 @@ struct Session::State final : std::enable_shared_from_this<State> {
         if (device.ConnectionStatus() != BluetoothConnectionStatus::Connected || session.SessionStatus() != GattSessionStatus::Active) {
             const auto at = GetTickCount64();
             report("BEGIN BLE/GATT connection readiness wait within original deadline");
-            while (device.ConnectionStatus() != BluetoothConnectionStatus::Connected || session.SessionStatus() != GattSessionStatus::Active) {
+            for (;;) {
+                const auto observed = stateChanged.generation();
+                if (device.ConnectionStatus() == BluetoothConnectionStatus::Connected &&
+                    session.SessionStatus() == GattSessionStatus::Active) break;
                 check("BLE/GATT connection readiness wait");
-                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                stateChanged.wait(observed);
             }
             report("END BLE/GATT connection readiness wait elapsedMs=" + std::to_string(GetTickCount64() - at));
         }
@@ -457,6 +467,18 @@ struct Session::State final : std::enable_shared_from_this<State> {
     ConnectionTarget target() const {
         std::lock_guard lock(mutex);
         return targetLocked();
+    }
+
+    std::optional<ConnectionTarget> readySamplingTarget() const {
+        check("request-local RSSI preparation");
+        std::lock_guard lock(mutex);
+        try {
+            if (requestActive && device && session && !closing &&
+                device.ConnectionStatus() == BluetoothConnectionStatus::Connected &&
+                session.SessionStatus() == GattSessionStatus::Active) return targetLocked();
+        } catch (const VerificationError&) { /* Retry via the normal connect path. */ }
+        catch (const hresult_error&) { /* No warm target available. */ }
+        return std::nullopt;
     }
 
     void refresh() {
@@ -540,4 +562,5 @@ std::uint64_t Session::revision() const { std::lock_guard lock(state_->mutex); r
 CommunicationEvidence Session::evidence() const { return state_->evidence(); }
 CommunicationEvidence Session::evidence(const ConnectionTarget& expected) const { return state_->evidence(&expected); }
 ConnectionTarget Session::target() const { return state_->target(); }
+std::optional<ConnectionTarget> Session::readySamplingTarget() const { return state_->readySamplingTarget(); }
 }

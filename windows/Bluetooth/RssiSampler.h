@@ -81,6 +81,7 @@ public:
         proof_.sampledAt = 0;
         proof_.rssi = -127;
     }
+    const ConnectionTarget& target() const noexcept { return proof_.target; }
     RssiEvidence evidence(const ConnectionTarget& current) const {
         auto result = proof_;
         if (result.failure == Failure::none && result.target != current) {
@@ -115,6 +116,8 @@ public:
     void updateTarget(ConnectionTarget target);
     RssiEvidence evidence(const ConnectionTarget& current) const;
     std::string diagnostics() const;
+    std::uint64_t changeGeneration() const;
+    void waitForChange(std::uint64_t observed) const;
     bool healthy() const;
     void endRequest();
     void stop();

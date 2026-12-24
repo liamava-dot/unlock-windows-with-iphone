@@ -8,6 +8,7 @@
 #include <winrt/Windows.Devices.Enumeration.h>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 
 namespace unlock_windows::system_ble {
@@ -88,6 +89,8 @@ public:
     CommunicationEvidence evidence() const;
     CommunicationEvidence evidence(const ConnectionTarget& expected) const;
     ConnectionTarget target() const;
+    // Only a scheduling hint for an existing warm scanner; never proof.
+    std::optional<ConnectionTarget> readySamplingTarget() const;
 private:
     struct State;
     std::shared_ptr<State> state_;

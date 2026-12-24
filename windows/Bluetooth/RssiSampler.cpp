@@ -3,6 +3,7 @@
 #include <Windows.h>
 #undef GetCurrentTime
 #include "RssiSampler.h"
+#include "ChangeNotification.h"
 #include <winrt/Windows.Devices.Bluetooth.Advertisement.h>
 #include <winrt/Windows.Foundation.h>
 #include <chrono>
@@ -15,6 +16,7 @@ using namespace Windows::Devices::Bluetooth::Advertisement;
 struct RssiSampler::State final {
     mutable std::mutex mutex;
     detail::RssiSamples samples;
+    detail::ChangeNotification changed;
     BluetoothLEAdvertisementWatcher watcher{nullptr};
     BluetoothLEAdvertisementWatcher::Received_revoker received;
     BluetoothLEAdvertisementWatcher::Stopped_revoker stopped;
@@ -54,7 +56,7 @@ void RssiSampler::startBackground(ConnectionTarget target) {
                     std::lock_guard lock(self->mutex);
                     ++self->watcherCallbacks;
                     if (!self->firstWatcherCallbackAt) self->firstWatcherCallbackAt = now;
-                    const auto activeTarget = self->samples.evidence({}).target;
+                    const auto& activeTarget = self->samples.target();
                     const bool radioMatch = activeTarget.address == address && activeTarget.addressType == type;
                     if (radioMatch) {
                         ++self->watcherTargetMatches;
@@ -86,6 +88,7 @@ void RssiSampler::startBackground(ConnectionTarget target) {
                     case detail::RssiSampleResult::accepted:
                         ++self->accepted;
                         if (!self->firstAcceptedAt) self->firstAcceptedAt = now;
+                        self->changed.notify();
                         break;
                     default: break;
                     }
@@ -93,6 +96,7 @@ void RssiSampler::startBackground(ConnectionTarget target) {
                     std::lock_guard lock(self->mutex);
                     self->samples.fail();
                     self->failed = true;
+                    self->changed.notify();
                 }
             }
         });
@@ -101,6 +105,7 @@ void RssiSampler::startBackground(ConnectionTarget target) {
                 std::lock_guard lock(self->mutex);
                 self->samples.fail();
                 self->failed = true;
+                self->changed.notify();
             }
         });
         state_->watcher.Start();
@@ -145,7 +150,7 @@ void RssiSampler::beginRequest(ConnectionTarget target, std::uint64_t started,
 void RssiSampler::updateTarget(ConnectionTarget target) {
     if (!state_) throw VerificationError(Failure::cancelled, "RSSI sampler is not active");
     std::lock_guard lock(state_->mutex);
-    const auto previous = state_->samples.evidence(target).target;
+    const auto& previous = state_->samples.target();
     const bool physicalChange = previous.endpointId != target.endpointId || previous.address != target.address ||
         previous.addressType != target.addressType;
     if (state_->samples.updateTarget(std::move(target), GetTickCount64())) {
@@ -158,6 +163,16 @@ RssiEvidence RssiSampler::evidence(const ConnectionTarget& current) const {
     if (!state_) return {Failure::cancelled};
     std::lock_guard lock(state_->mutex);
     return state_->samples.evidence(current);
+}
+
+std::uint64_t RssiSampler::changeGeneration() const {
+    if (!state_) throw VerificationError(Failure::cancelled, "RSSI sampler is not active");
+    return state_->changed.generation();
+}
+
+void RssiSampler::waitForChange(std::uint64_t observed) const {
+    if (!state_) throw VerificationError(Failure::cancelled, "RSSI sampler is not active");
+    state_->changed.wait(observed);
 }
 
 std::string RssiSampler::diagnostics() const {

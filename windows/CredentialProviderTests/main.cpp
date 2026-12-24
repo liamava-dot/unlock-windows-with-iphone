@@ -6,6 +6,7 @@
 #include "../CredentialProvider/ApprovalPolling.h"
 #include "../SavedCredential/SavedCredentialIpc.h"
 #include "../SavedCredential/AutomaticUnlock.h"
+#include "../SavedCredential/CredentialWake.h"
 #include "../ComponentFiles.h"
 #include "../Resources/resource.h"
 
@@ -428,6 +429,51 @@ void testAutomaticUnlockEvents() {
     require(!manual.eligible(true, true), "manual Unlock must consume delayed wake notifications too");
 }
 
+void testCredentialWake() {
+    using namespace unlock_windows::saved_credential;
+    // Validate the actual production descriptor without requiring this
+    // test runner to be LocalSystem or creating any named global object.
+    const auto accepts = [](const wchar_t* sddl) {
+        PSECURITY_DESCRIPTOR descriptor = nullptr;
+        require(ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &descriptor, nullptr),
+            "fixture descriptor must parse");
+        const auto valid = systemOnlyWakeDescriptor(descriptor);
+        LocalFree(descriptor);
+        return valid;
+    };
+    require(accepts(kCredentialWakeSddl), "SYSTEM-only service event descriptor accepted");
+    require(!accepts(L"O:BAD:P(A;;GA;;;SY)"), "different owner rejected");
+    require(!accepts(L"O:SYD:P(A;;GA;;;SY)(A;;GR;;;AU)"), "additional reader rejected");
+    require(!accepts(L"O:SYD:P(A;;GA;;;WD)"), "world access rejected");
+    require(!systemOnlyWakeDescriptor(nullptr), "missing descriptor rejected");
+    SECURITY_DESCRIPTOR empty{};
+    ACL emptyAcl{};
+    alignas(DWORD) BYTE systemSid[SECURITY_MAX_SID_SIZE]{};
+    DWORD sidSize = sizeof(systemSid);
+    require(CreateWellKnownSid(WinLocalSystemSid, nullptr, systemSid, &sidSize) &&
+        InitializeSecurityDescriptor(&empty, SECURITY_DESCRIPTOR_REVISION) &&
+        SetSecurityDescriptorOwner(&empty, systemSid, FALSE) &&
+        InitializeAcl(&emptyAcl, sizeof(emptyAcl), ACL_REVISION) &&
+        SetSecurityDescriptorDacl(&empty, TRUE, &emptyAcl, FALSE) &&
+        !systemOnlyWakeDescriptor(&empty), "empty ACL rejected");
+
+    wchar_t a[96]{}, b[96]{};
+    require(credentialWakeName(1, a) && credentialWakeName(2, b) && std::wcscmp(a,b) != 0 &&
+        !credentialWakeName(0xffffffff, a), "event address scoped to a valid console session");
+    const HANDLE stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    const HANDLE hint = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    require(stop && hint, "unnamed test events available");
+    require(waitForCredentialWake(stop, hint, 0) == WAIT_TIMEOUT, "no hint uses normal timeout");
+    require(SetEvent(hint) && waitForCredentialWake(stop, hint, 100) == WAIT_OBJECT_0 + 1,
+        "a pending notification wakes the query worker");
+    require(waitForCredentialWake(stop, hint, 0) == WAIT_TIMEOUT, "auto-reset consumes one coalesced notification");
+    require(waitForCredentialWake(stop, nullptr, 0) == WAIT_TIMEOUT, "missing optional event leaves timer");
+    require(SetEvent(stop) && SetEvent(hint) && waitForCredentialWake(stop, hint, 0) == WAIT_OBJECT_0,
+        "stop must still take precedence over simultaneous hints");
+    CloseHandle(hint);
+    CloseHandle(stop);
+}
+
 void run() {
     using unlock_windows::credential_provider::approvalPollInterval;
     using unlock_windows::saved_credential::AuthenticationStage;
@@ -438,7 +484,17 @@ void run() {
     for (const auto stage : {AuthenticationStage::idle, AuthenticationStage::failed,
         AuthenticationStage::consumed, AuthenticationStage::completed})
         require(approvalPollInterval(stage) == 500, "inactive requests should return to idle polling");
+    using unlock_windows::credential_provider::approvalNextPollInterval;
+    require(approvalNextPollInterval(AuthenticationStage::approved, false, true) == 0,
+        "approval observed between an empty offer and status query must trigger one immediate requery");
+    require(approvalNextPollInterval(AuthenticationStage::approved, true, true) == 100 &&
+        approvalNextPollInterval(AuthenticationStage::approved, false, false) == 100,
+        "already approved, received offer or failed offer query must not spin");
+    require(approvalNextPollInterval(AuthenticationStage::verifying, false, true) == 100 &&
+        approvalNextPollInterval(AuthenticationStage::idle, false, true) == 500,
+        "other stages keep the normal cadence");
     testAutomaticUnlockEvents();
+    testCredentialWake();
     const auto comResult = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     require(SUCCEEDED(comResult), "CoInitializeEx failed");
     testPasswordSerialization();

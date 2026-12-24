@@ -3,6 +3,7 @@
 
 #include <initguid.h>
 #include "SavedCredentialIpc.h"
+#include "CredentialWake.h"
 #include "AutomaticUnlock.h"
 #include "SavedCredentialVault.h"
 #include "LastUnlock.h"
@@ -80,6 +81,34 @@ struct Handle final {
         return *this;
     }
     ~Handle() { if (value != nullptr && value != INVALID_HANDLE_VALUE) CloseHandle(value); }
+};
+
+class CredentialWakeSignal final {
+public:
+    // Called only after LogonUI passes the original locked-console/identity
+    // status checks. A failed security check must never take unlock offline.
+    void prepare(DWORD session) noexcept {
+        try {
+            std::lock_guard lock(mutex_);
+            if (session == session_) return;
+            session_ = session;
+            event_ = Handle(createCredentialWake(session));
+            if (!event_.value) OutputDebugStringW(L"[SavedCredential] optional query wake unavailable; retain polling\n");
+        } catch (...) { OutputDebugStringW(L"[SavedCredential] query wake preparation failed\n"); }
+    }
+
+    void signal(DWORD session) noexcept {
+        try {
+            std::lock_guard lock(mutex_);
+            if (session == session_ && event_.value && !SetEvent(event_.value))
+                OutputDebugStringW(L"[SavedCredential] query wake signal failed; retain polling\n");
+        } catch (...) { OutputDebugStringW(L"[SavedCredential] query wake signal failed\n"); }
+    }
+
+private:
+    std::mutex mutex_;
+    DWORD session_ = 0xffffffff;
+    Handle event_;
 };
 
 std::vector<std::uint8_t> tokenInfo(const HANDLE token, const TOKEN_INFORMATION_CLASS field) {
@@ -368,6 +397,9 @@ public:
     void notifyStateChange() noexcept {
         stateChanged_ = true;
         wake_.notify_one();
+        // Power/session notifications have already updated the authoritative
+        // wake-ticket state. Waking LogonUI cannot create or consume a ticket.
+        credentialWake_.signal(gObservedConsoleSession.load());
     }
 
     Packet process(const HANDLE pipe, Packet& request) {
@@ -575,6 +607,7 @@ public:
                 Identity identity;
                 if (!decodeIdentity(request.payload.value.data(), request.payload.value.size(), identity) ||
                     identity.sid != console.sid) return response;
+                credentialWake_.prepare(console.session);
                 if (authenticationIdentity_ && sameIdentity(identity, *authenticationIdentity_)) {
                     if (!encodeAuthenticationStatus(authenticationStatus_, response.payload)) fail("authentication status encoding failed");
                 } else if (!encodeAuthenticationStatus({}, response.payload)) fail("idle status encoding failed");
@@ -827,7 +860,10 @@ private:
         appendDiagnostic(std::string(task_->binding ? "binding" : "authentication") + " request=" + status.requestId +
             " failure=" + std::to_string(static_cast<unsigned>(reason)) + ": " +
             (detail.empty() ? winrt::to_string(authenticationStatusText(status)) : detail));
-        if (!task_->binding) logAuthentication();
+        if (!task_->binding) {
+            logAuthentication();
+            credentialWake_.signal(task_->session);
+        }
     }
 
     void expireRequest(const Console& console) {
@@ -886,6 +922,9 @@ private:
         unlockHistory_.cancelPending();
         unlockProcess_ = Handle{};
         wake_.notify_one();
+        // The manual UI thread has started verification; its independent
+        // approval watcher might still be on an idle timer.
+        if (!binding && !automaticLidEpoch) credentialWake_.signal(console.session);
     }
 
     void workerMain() noexcept {
@@ -1065,7 +1104,8 @@ private:
                         connection->verifyCommunication();
                     }
                     else {
-                        if (!retainedSampler || !retainedSampler->healthy()) {
+                        const bool retainedWatcher = retainedSampler && retainedSampler->healthy();
+                        if (!retainedWatcher) {
                             if (retainedSampler) {
                                 try { retainedSampler->stop(); }
                                 catch (...) { OutputDebugStringW(L"Unhealthy RSSI watcher cleanup failed\n"); }
@@ -1077,7 +1117,7 @@ private:
                         }
                         sampler = retainedSampler;
                         unlock_windows::system_ble::verifyUnlockPresence(*connection, *sampler,
-                            task->started, task->deadline, task->change.candidate.threshold, report);
+                            task->started, task->deadline, task->change.candidate.threshold, report, retainedWatcher);
                     }
                     {
                         std::lock_guard lock(mutex_);
@@ -1113,6 +1153,7 @@ private:
                             grant_ = Grant{task->identity, task->session, expires, nonce, task->consoleGeneration};
                             authenticationStatus_.stage = AuthenticationStage::approved;
                             logAuthentication();
+                            credentialWake_.signal(task->session);
                         }
                     }
                     while (!task->cancelled && !gStopping) {
@@ -1246,6 +1287,7 @@ private:
     bool stopping_ = false;
     std::condition_variable wake_;
     std::atomic_bool stateChanged_{false};
+    CredentialWakeSignal credentialWake_;
     std::thread worker_;
 };
 

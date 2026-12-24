@@ -7,6 +7,7 @@
 #include "ApprovalPolling.h"
 #include "SavedCredentialIpc.h"
 #include "../SavedCredential/AutomaticUnlock.h"
+#include "../SavedCredential/CredentialWake.h"
 #include "../Setup/SetupIdentity.h"
 #include "../Resources/resource.h"
 #include <algorithm>
@@ -105,6 +106,7 @@ struct ApprovalWatch final {
     HWND window = nullptr;
     UINT_PTR generation = 0;
     HANDLE stop = nullptr;
+    HANDLE queryWake = nullptr;
     std::mutex mutex;
     std::optional<unlock_windows::saved_credential::AutoSubmitOffer> offer;
     std::wstring failure;
@@ -117,12 +119,15 @@ struct ApprovalWatch final {
     ~ApprovalWatch() {
         if (stop != nullptr) SetEvent(stop);
         if (worker.joinable()) worker.join();
+        if (queryWake != nullptr) CloseHandle(queryWake);
         if (stop != nullptr) CloseHandle(stop);
     }
 
     void run() noexcept {
         using namespace unlock_windows::saved_credential;
         HRESULT previousError = S_OK;
+        bool previousApproved = false;
+        ULONGLONG nextWakeOpenAt = 0;
         try {
             while (WaitForSingleObject(stop, 0) == WAIT_TIMEOUT) {
                 const auto sampleStarted = GetTickCount64();
@@ -206,8 +211,18 @@ struct ApprovalWatch final {
                         }
                     }
                 }
-                const auto pollInterval = unlock_windows::credential_provider::approvalPollInterval(
-                    latestStatus ? latestStatus->stage : AuthenticationStage::idle);
+                const auto stage = latestStatus ? latestStatus->stage : AuthenticationStage::idle;
+                const auto pollInterval = unlock_windows::credential_provider::approvalNextPollInterval(
+                    stage, previousApproved, SUCCEEDED(status) && reply.payload.value.empty());
+                previousApproved = stage == AuthenticationStage::approved;
+                // A verified status exchange let the service prepare the
+                // session-specific event. Failure or an older service keeps
+                // the existing timers, with infrequent open retries.
+                const auto now = GetTickCount64();
+                if (!queryWake && latestStatus && now >= nextWakeOpenAt) {
+                    queryWake = openCredentialWake(session);
+                    nextWakeOpenAt = now + 1000;
+                }
                 {
                     std::lock_guard lock(mutex);
                     failure = latest;
@@ -222,9 +237,15 @@ struct ApprovalWatch final {
                     logAutoSubmitError(L"phone status PostMessage", HRESULT_FROM_WIN32(GetLastError()));
                     return;
                 }
-                const DWORD waited = WaitForSingleObject(stop, pollInterval);
+                DWORD waited = waitForCredentialWake(stop, queryWake, pollInterval);
+                if (queryWake && waited == WAIT_FAILED) {
+                    logAutoSubmitError(L"optional query wake", HRESULT_FROM_WIN32(GetLastError()));
+                    CloseHandle(queryWake);
+                    queryWake = nullptr;
+                    waited = WaitForSingleObject(stop, pollInterval);
+                }
                 if (waited == WAIT_OBJECT_0) return;
-                if (waited != WAIT_TIMEOUT) {
+                if (waited != WAIT_TIMEOUT && waited != WAIT_OBJECT_0 + 1) {
                     logAutoSubmitError(L"approval wait", HRESULT_FROM_WIN32(GetLastError()));
                     return;
                 }

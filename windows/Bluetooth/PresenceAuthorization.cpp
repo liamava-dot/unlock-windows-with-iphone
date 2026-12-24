@@ -3,8 +3,6 @@
 #include <Windows.h>
 #undef GetCurrentTime
 #include "PresenceAuthorization.h"
-#include <chrono>
-#include <thread>
 
 namespace unlock_windows::system_ble {
 PresenceEvidence presenceEvidence(const Session& session, const RssiSampler& sampler) {
@@ -12,8 +10,11 @@ PresenceEvidence presenceEvidence(const Session& session, const RssiSampler& sam
 }
 
 void verifyUnlockPresence(Session& session, RssiSampler& sampler, std::uint64_t started,
-    std::uint64_t deadline, int threshold, const std::function<void(const std::string&)>& report) {
+    std::uint64_t deadline, int threshold, const std::function<void(const std::string&)>& report, bool retainedWatcher) {
     detail::verifyUnlockPresence(session, sampler, started, deadline, threshold, report,
-        [] { return GetTickCount64(); }, [] { std::this_thread::sleep_for(std::chrono::milliseconds(20)); });
+        [] { return GetTickCount64(); }, [&sampler] {
+            const auto observed = sampler.changeGeneration();
+            return [&sampler, observed] { sampler.waitForChange(observed); };
+        }, retainedWatcher ? session.readySamplingTarget() : std::nullopt);
 }
 }
