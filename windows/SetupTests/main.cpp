@@ -1,6 +1,7 @@
 // Created by Rui MA on 28 Sep 2026
 
 #include "../Setup/ComponentState.h"
+#include "../Setup/SetupIdentity.h"
 #include "../ComponentFiles.h"
 #include "../DesktopApp/DesktopApp.h"
 #include <cwchar>
@@ -22,7 +23,21 @@ ComponentSnapshot completeInstallation() {
     snapshot.targetSid = L"S-1-5-21-1-2-3-1001";
     return snapshot;
 }
+void testTargetIdentity() {
+    const std::wstring user = L"S-1-5-21-1-2-3-1001";
+    std::wstring target;
+    expect(normalizeTargetSid(user, target) == S_OK && target == user, "A console user SID must round trip");
+    for (const auto* invalid : {L"", L"invalid", L"S-1-5-18", L"S-1-5-19", L"S-1-5-20", L"SY", L"LS", L"NS"}) {
+        target = user;
+        expect(FAILED(normalizeTargetSid(invalid, target)) && target.empty(),
+            "Invalid SIDs and service accounts must fail without retaining a previous identity");
+    }
+    expect(FAILED(normalizeTargetSid(user + L'\0' + L"other", target)) && target.empty(),
+        "A valid SID prefix cannot hide trailing data");
+    std::cout << "Setup target SID tests passed\n";
+}
 int main() {
+    testTargetIdentity();
     using unlock_windows::desktop_app::Role;
     const auto launch = [](std::initializer_list<const wchar_t*> values) {
         std::vector<wchar_t*> arguments;

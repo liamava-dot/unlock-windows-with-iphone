@@ -7,6 +7,10 @@
 #include <sddl.h>
 #include <filesystem>
 #include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 #include <winrt/base.h>
 
 namespace unlock_windows::storage {
@@ -50,5 +54,74 @@ inline void ensureProtectedDirectory(const std::filesystem::path& path, bool cre
         if (!made && error != ERROR_ALREADY_EXISTS) throw winrt::hresult_error(HRESULT_FROM_WIN32(error));
     }
     verifyProtectedPath(path, true);
+}
+
+inline constexpr std::size_t kPendingNonceBytes = 16;
+inline constexpr wchar_t kHexDigits[] = L"0123456789abcdef";
+
+struct CiphertextNames final {
+    std::wstring primary, prefix, suffix;
+
+    bool matches(std::wstring_view name) const {
+        if (name == primary) return true;
+        if (name.size() != prefix.size() + 2 * kPendingNonceBytes + suffix.size() ||
+            !name.starts_with(prefix) || !name.ends_with(suffix)) return false;
+        const auto nonce = name.substr(prefix.size(), 2 * kPendingNonceBytes);
+        return nonce.find_first_not_of(kHexDigits) == std::wstring_view::npos;
+    }
+};
+
+enum class OtherFiles { preserve, reject };
+
+// Callers serialize writes. Pin every recognized file for deletion before
+// marking any of them, so a locked or unsafe sibling leaves the set intact.
+inline void removeProtectedFiles(const std::filesystem::path& directory, const CiphertextNames& names,
+    OtherFiles others, void (*additionalCheck)(const std::filesystem::path&) = nullptr) {
+    if (GetFileAttributesW(directory.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        const auto error = GetLastError();
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return;
+        throw winrt::hresult_error(HRESULT_FROM_WIN32(error));
+    }
+    verifyProtectedPath(directory, true);
+    if (additionalCheck) additionalCheck(directory);
+    struct File final { std::filesystem::path path; winrt::handle handle; };
+    std::vector<File> files;
+    for (const auto& entry : std::filesystem::directory_iterator(directory)) {
+        const auto& path = entry.path();
+        if (!names.matches(path.filename().wstring())) {
+            if (others == OtherFiles::reject) throw std::runtime_error("Unexpected file in credential vault");
+            continue;
+        }
+        const auto raw = CreateFileW(path.c_str(), DELETE | FILE_READ_ATTRIBUTES, 0, nullptr,
+            OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (raw == INVALID_HANDLE_VALUE) winrt::throw_last_error();
+        winrt::handle handle(raw);
+        BY_HANDLE_FILE_INFORMATION info{};
+        winrt::check_bool(GetFileInformationByHandle(raw, &info));
+        if ((info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY |
+                                     FILE_ATTRIBUTE_READONLY)) || info.nNumberOfLinks != 1)
+            throw std::runtime_error("Unsafe protected file type or link");
+        verifyProtectedPath(path, false);
+        if (additionalCheck) additionalCheck(path);
+        files.push_back({path, std::move(handle)});
+    }
+
+    FILE_DISPOSITION_INFO disposition{TRUE};
+    for (auto& file : files) {
+        winrt::check_bool(SetFileInformationByHandle(file.handle.get(), FileDispositionInfo,
+            &disposition, sizeof(disposition)));
+        file.handle = winrt::handle{};
+    }
+    const auto confirmAbsent = [](const std::filesystem::path& path) {
+        if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES)
+            throw std::runtime_error("Protected file deletion unconfirmed");
+        const auto error = GetLastError();
+        if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND)
+            throw winrt::hresult_error(HRESULT_FROM_WIN32(error));
+    };
+    for (const auto& file : files) confirmAbsent(file.path);
+    confirmAbsent(directory / names.primary);
+    if (others == OtherFiles::reject && !std::filesystem::is_empty(directory))
+        throw std::runtime_error("Credential vault cleanup incomplete");
 }
 }

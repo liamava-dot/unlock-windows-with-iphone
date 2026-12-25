@@ -5,9 +5,28 @@
 #include "SetupContract.h"
 #include <Windows.h>
 #include <sddl.h>
+#include <string_view>
 #include <vector>
 
 namespace unlock::components {
+// Compare canonical SIDs so aliases cannot select a built-in service account.
+inline HRESULT normalizeTargetSid(const std::wstring& text, std::wstring& target) {
+    target.clear();
+    if (text.empty() || text.find(L'\0') != std::wstring::npos) return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+    PSID sid = nullptr;
+    if (!ConvertStringSidToSidW(text.c_str(), &sid)) return HRESULT_FROM_WIN32(GetLastError());
+    LPWSTR normalized = nullptr;
+    const BOOL converted = ConvertSidToStringSidW(sid, &normalized);
+    const DWORD error = converted ? ERROR_SUCCESS : GetLastError();
+    LocalFree(sid);
+    if (!converted) return HRESULT_FROM_WIN32(error);
+    struct Text final { LPWSTR value; ~Text() { LocalFree(value); } } ownedText{normalized};
+    if (std::wstring_view(normalized) == L"S-1-5-18" || std::wstring_view(normalized) == L"S-1-5-19" ||
+        std::wstring_view(normalized) == L"S-1-5-20") return E_INVALIDARG;
+    target = normalized;
+    return S_OK;
+}
+
 inline HRESULT readSetupTargetSid(std::wstring& target) {
     target.clear();
     HKEY key = nullptr;
@@ -29,16 +48,6 @@ inline HRESULT readSetupTargetSid(std::wstring& target) {
     if (bytes < 2 * sizeof(wchar_t) || bytes % sizeof(wchar_t) || bytes > value.size() * sizeof(wchar_t) ||
         value[bytes / sizeof(wchar_t) - 1] != L'\0') return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
     const std::wstring text(value.data(), bytes / sizeof(wchar_t) - 1);
-    if (text.find(L'\0') != std::wstring::npos) return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
-    PSID sid = nullptr;
-    if (!ConvertStringSidToSidW(text.c_str(), &sid)) return HRESULT_FROM_WIN32(GetLastError());
-    LPWSTR normalized = nullptr;
-    const BOOL converted = ConvertSidToStringSidW(sid, &normalized);
-    const DWORD error = converted ? ERROR_SUCCESS : GetLastError();
-    LocalFree(sid);
-    if (!converted) return HRESULT_FROM_WIN32(error);
-    struct Text final { LPWSTR value; ~Text() { LocalFree(value); } } ownedText{normalized};
-    target = normalized;
-    return S_OK;
+    return normalizeTargetSid(text, target);
 }
 }

@@ -35,6 +35,12 @@ States distinguish idle, verifying, approved, failed, consumed and completed bin
 Request completion clears evidence while retaining a valid connection. Disconnect invalidates evidence/structure and leaves Windows reconnection intent active; reconnection never approves a request. Logoff, account/binding change, suspend and service stop close the connection. Preparation errors are explicit; stable failures wait for an explicit request or changed context rather than retrying indefinitely.
 
 The service consumes authorization before decrypting. CP rebuild, packing failure and native password rejection cannot restore it. Connection, selected BLE pairing/removal, console/power/account and registration changes invalidate affected requests. Actual native Windows session recovery remains the acceptance result.
+## Removing credentials and bindings
+
+The service checks the vault directory, filenames, file types, ownership and SYSTEM-only permissions before deleting any saved or temporary ciphertext. An unknown vault entry blocks cleanup. The service opens every selected file for deletion first, so an unsafe or locked file blocks the entire preflight. Deletion failures are reported. An I/O failure after deletion begins cannot roll back a file already removed.
+
+Unbinding and EXE uninstall check the protected binding directory and remove the binding and any orphaned pending writes matching `enrollment.dat.pending-` followed by 32 lowercase hexadecimal digits. Unrelated files and Windows Bluetooth pairing remain in place.
+
 ## Password management
 
 After the first native sign-in, choose **Start setup** on the installation result page or launch `--setup`. The elevated WinUI password window verifies the installed target account. Only a saved copy matching the complete verified identity permits skipping the password step. Saving a copy successfully enables binding on the ordinary Status page; cancellation and failure do not. For independent maintenance, open tray **Password…** and choose save, update or removal.

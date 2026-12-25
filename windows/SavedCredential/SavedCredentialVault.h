@@ -11,6 +11,10 @@ namespace unlock_windows::saved_credential {
 
 inline constexpr wchar_t kVaultDirectoryName[] = L"UnlockWindowsSavedCredential";
 
+inline constexpr wchar_t kVaultFileName[] = L"saved-credential.dat";
+inline constexpr wchar_t kVaultPendingPrefix[] = L"temporary-";
+inline constexpr wchar_t kVaultPendingSuffix[] = L".dat";
+
 class Vault final {
 public:
     Vault();

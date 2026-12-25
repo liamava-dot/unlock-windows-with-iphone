@@ -4,6 +4,7 @@
 #pragma once
 
 #include "WindowsAdapter.h"
+#include "SetupIdentity.h"
 #include "../Resources/resource.h"
 #include "../Enrollment/EnrollmentStore.h"
 #include <Windows.h>
@@ -81,11 +82,9 @@ inline void checkWin32(const BOOL result, const std::wstring& action) {
 }
 
 inline void validateTargetSid(const std::wstring& sid) {
-    PSID binary = nullptr;
-    checkWin32(ConvertStringSidToSidW(sid.c_str(), &binary), L"Validate target SID");
-    const bool valid = IsValidSid(binary) != FALSE;
-    LocalFree(binary);
-    if (!valid || sid == L"S-1-5-18") throw ComponentError(L"A real console user is required.");
+    std::wstring normalized;
+    if (FAILED(normalizeTargetSid(sid, normalized)) || normalized != sid)
+        throw ComponentError(L"A real console user is required.");
 }
 
 struct RegistryValue final {

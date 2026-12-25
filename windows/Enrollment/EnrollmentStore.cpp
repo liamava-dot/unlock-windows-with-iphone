@@ -315,14 +315,13 @@ void EnrollmentStore::save(const BindingRecord& record, const std::function<void
         kFileVersion,
         static_cast<std::uint16_t>(encrypted.size())
     };
-    std::array<std::uint8_t, 16> nonce{};
+    std::array<std::uint8_t, storage::kPendingNonceBytes> nonce{};
     requireNtStatus(BCryptGenRandom(nullptr, nonce.data(), static_cast<ULONG>(nonce.size()),
         BCRYPT_USE_SYSTEM_PREFERRED_RNG), "BCryptGenRandom(enrollment temporary file)");
     std::wstring temporary = path_ + kEnrollmentPendingSuffix;
-    constexpr wchar_t alphabet[] = L"0123456789abcdef";
     for (const auto value : nonce) {
-        temporary += alphabet[value >> 4];
-        temporary += alphabet[value & 15];
+        temporary += storage::kHexDigits[value >> 4];
+        temporary += storage::kHexDigits[value & 15];
     }
     PSECURITY_DESCRIPTOR descriptor = nullptr;
     auto attributes = protectedFileAttributes(descriptor);
@@ -368,13 +367,10 @@ void EnrollmentStore::save(const BindingRecord& record, const std::function<void
 
 void EnrollmentStore::remove() const {
     WriterLock writer;
-    if (DeleteFileW(path_.c_str()) == FALSE) {
-        const DWORD error = GetLastError();
-        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
-            return;
-        }
-        throw std::runtime_error(win32Error("DeleteFile(enrollment)"));
-    }
+    const std::filesystem::path path(path_);
+    const auto name = path.filename().wstring();
+    storage::removeProtectedFiles(path.parent_path(), {name, name + kEnrollmentPendingSuffix, L""},
+        storage::OtherFiles::preserve);
 }
 
 } // namespace unlock_windows::system_ble

@@ -1,6 +1,7 @@
 // Created by Rui MA on 30 Sep 2026
 
 #include "SavedCredentialVault.h"
+#include "../ProtectedStorage.h"
 
 #include <bcrypt.h>
 #include <dpapi.h>
@@ -235,7 +236,7 @@ bool fileExists(const std::filesystem::path& file) {
 Vault::Vault() {
     requireSystemContext();
     directory_ = programData() / kVaultDirectoryName;
-    file_ = directory_ / L"saved-credential.dat";
+    file_ = directory_ / kVaultFileName;
     SecurityDescriptor security;
     auto attributes = security.attributes();
     if (!CreateDirectoryW(directory_.c_str(), &attributes) && GetLastError() != ERROR_ALREADY_EXISTS) {
@@ -290,16 +291,15 @@ void Vault::save(const Identity& identity, const std::uint8_t* password,
     LocalFree(protectedBlob.pbData);
     if (disk.value.size() > kMaxFileBytes) fail("saved credential vault output too large");
 
-    std::array<std::uint8_t, 16> nonce{};
+    std::array<std::uint8_t, storage::kPendingNonceBytes> nonce{};
     if (BCryptGenRandom(nullptr, nonce.data(), static_cast<ULONG>(nonce.size()),
             BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0) fail("saved credential temporary file name RNG failed");
-    wchar_t suffix[33]{};
+    wchar_t suffix[2 * storage::kPendingNonceBytes + 1]{};
     for (std::size_t i = 0; i < nonce.size(); ++i) {
-        constexpr wchar_t hex[] = L"0123456789abcdef";
-        suffix[i * 2] = hex[nonce[i] >> 4];
-        suffix[i * 2 + 1] = hex[nonce[i] & 0x0f];
+        suffix[i * 2] = storage::kHexDigits[nonce[i] >> 4];
+        suffix[i * 2 + 1] = storage::kHexDigits[nonce[i] & 0x0f];
     }
-    const auto temporary = directory_ / (std::wstring(L"temporary-") + suffix + L".dat");
+    const auto temporary = directory_ / (std::wstring(kVaultPendingPrefix) + suffix + kVaultPendingSuffix);
     SecurityDescriptor security;
     auto attributes = security.attributes();
     const HANDLE handle = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, &attributes,
@@ -330,29 +330,8 @@ SensitiveBytes Vault::release(const Identity& expected) const {
 
 void Vault::clear() {
     requireSystemContext();
-    assertNotReparse(directory_);
-    assertSystemOnly(directory_);
-    if (fileExists(file_)) {
-        assertSystemOnly(file_);
-        if (!DeleteFileW(file_.c_str())) fail("saved credential saved credential deletion failed");
-    }
-    for (const auto& entry : std::filesystem::directory_iterator(directory_)) {
-        const auto name = entry.path().filename().wstring();
-        bool temporary = name.size() == 46 && name.compare(0, 10, L"temporary-") == 0 &&
-            name.compare(42, 4, L".dat") == 0;
-        for (std::size_t index = 10; temporary && index < 42; ++index) {
-            const auto character = name[index];
-            temporary = (character >= L'0' && character <= L'9') ||
-                (character >= L'a' && character <= L'f');
-        }
-        if (!temporary) fail("saved credential vault contains an unknown file; cleanup not confirmed");
-        assertNotReparse(entry.path());
-        assertSystemOnly(entry.path());
-        if (!DeleteFileW(entry.path().c_str())) {
-            fail("saved credential temporary ciphertext deletion failed");
-        }
-    }
-    if (fileExists(file_)) fail("saved credential saved credential deletion unconfirmed");
+    storage::removeProtectedFiles(directory_, {kVaultFileName, kVaultPendingPrefix, kVaultPendingSuffix},
+        storage::OtherFiles::reject, assertSystemOnly);
 }
 
 } // namespace unlock_windows::saved_credential

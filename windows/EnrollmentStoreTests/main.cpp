@@ -3,6 +3,7 @@
 #include "../Enrollment/EnrollmentStore.h"
 #include "../Enrollment/EnrollmentSession.h"
 #include "../ProtectedStorage.h"
+#include "../SavedCredential/SavedCredentialVault.h"
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -14,6 +15,51 @@ template<class Action> void rejects(Action action, const char* message) {
     bool rejected = false;
     try { action(); } catch (...) { rejected = true; }
     require(rejected, message);
+}
+
+// Exercise the same removal code and filenames under the runner's protected
+// fixture directory. Never open the service vault or change ProgramData.
+void testVaultPreflight(const std::filesystem::path& directory) {
+    using namespace unlock_windows::saved_credential;
+    namespace storage = unlock_windows::storage;
+    namespace fs = std::filesystem;
+    const storage::CiphertextNames names{kVaultFileName, kVaultPendingPrefix, kVaultPendingSuffix};
+    const auto primary = directory / kVaultFileName;
+    const auto pending = directory / L"temporary-0123456789abcdef0123456789abcdef.dat";
+    const auto unknown = directory / L"temporary-0123456789abcdef0123456789abcdeg.dat";
+    const auto clear = [&] { storage::removeProtectedFiles(directory, names, storage::OtherFiles::reject); };
+    for (const auto& path : {primary, pending, unknown}) {
+        std::ofstream file(path, std::ios::binary);
+        file << "fixture";
+        require(static_cast<bool>(file), "Cannot write vault fixture");
+    }
+    rejects(clear, "Unknown vault entry must block deletion");
+    require(fs::exists(primary) && fs::exists(pending) && fs::remove(unknown),
+        "Unknown name must leave all ciphertext intact");
+    {
+        winrt::handle locked(CreateFileW(pending.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr));
+        require(locked.get() != INVALID_HANDLE_VALUE, "Cannot lock pending ciphertext");
+        rejects(clear, "Locked ciphertext must block removal");
+    }
+    require(fs::exists(primary) && fs::exists(pending), "Locked sibling must leave both files intact");
+    rejects([&] {
+        storage::removeProtectedFiles(directory, names, storage::OtherFiles::reject, [](const fs::path& path) {
+            if (path.extension() == L".dat") throw std::runtime_error("Fixture ACL rejection");
+        });
+    }, "Additional access restrictions must be enforced before deletion");
+    require(fs::exists(primary) && fs::exists(pending), "Rejected ACL must preserve all files");
+    fs::remove(pending);
+    fs::create_hard_link(primary, pending);
+    rejects(clear, "Multiple links to a protected file must block deletion");
+    require(fs::exists(primary) && fs::remove(pending), "Hard link rejection must leave both entries intact");
+    fs::create_symlink(primary, pending);
+    rejects(clear, "A symbolic link must block vault cleanup");
+    require(fs::exists(primary) && fs::remove(pending), "Link rejection must preserve the target");
+    fs::copy_file(primary, pending);
+    clear();
+    clear();
+    require(fs::is_empty(directory), "Successful vault removal must leave the directory empty");
+    std::cout << "Vault removal preflight tests passed\n";
 }
 }
 
@@ -27,7 +73,8 @@ int main() {
         require(GetTempPathW(MAX_PATH, temporary) != 0, "Cannot locate temporary directory");
         directory = std::filesystem::path(temporary) / (L"unlock-binding-tests-" + std::to_wstring(GetCurrentProcessId()));
         storage::ensureProtectedDirectory(directory, true);
-        const auto path = directory / L"enrollment.dat";
+        testVaultPreflight(directory);
+        const auto path = directory / ble::kEnrollmentFileName;
         ble::EnrollmentStore store(path.wstring());
         require(!store.load(), "Absent binding must remain absent");
         const ble::BindingRecord first{ble::EnrollmentStore::currentUserSid(), L"classic-one", L"ble-one",
@@ -60,6 +107,7 @@ int main() {
             winrt::handle locked(CreateFileW(path.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr));
             require(locked.get() != INVALID_HANDLE_VALUE, "Cannot create exclusive-read fixture");
             rejects([&] { static_cast<void>(store.load()); }, "Read failures must be errors, not absent bindings");
+            rejects([&] { store.remove(); }, "A locked binding must fail deletion");
         }
         {
             struct Descriptor final { PSECURITY_DESCRIPTOR value = nullptr; ~Descriptor() { LocalFree(value); } } original, unsafe;
@@ -77,6 +125,8 @@ int main() {
                 DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr, nullptr, unsafeAcl, nullptr) == ERROR_SUCCESS,
                 "Cannot apply unsafe fixture ACL");
             rejects([&] { static_cast<void>(store.load()); }, "Unsafe ACLs must be errors, not absent bindings");
+            rejects([&] { store.remove(); }, "Unsafe binding ACLs must block deletion");
+            require(std::filesystem::exists(path), "Rejected deletion must preserve the binding");
             require(SetNamedSecurityInfoW(const_cast<wchar_t*>(path.c_str()), SE_FILE_OBJECT,
                 DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, nullptr, nullptr, originalAcl, nullptr) == ERROR_SUCCESS,
                 "Cannot restore original fixture ACL");
@@ -89,7 +139,29 @@ int main() {
             require(!file.bad() && unsupported.size() > 8, "Current-format fixture must contain encrypted data");
         }
         unsupported[4] ^= 0x80;
-        store.remove(); require(!store.load(), "Product removal must remove only the stored binding");
+        {
+            const auto pending = std::filesystem::path(path.wstring() + ble::kEnrollmentPendingSuffix +
+                L"0123456789abcdef0123456789abcdef");
+            const auto otherPending = std::filesystem::path(path.wstring() + ble::kEnrollmentPendingSuffix +
+                L"fedcba9876543210fedcba9876543210");
+            const auto unknown = std::filesystem::path(pending.wstring() + L"x");
+            std::filesystem::copy_file(path, pending);
+            std::filesystem::copy_file(path, otherPending);
+            std::filesystem::copy_file(path, unknown);
+            {
+                winrt::handle locked(CreateFileW(otherPending.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr));
+                require(locked.get() != INVALID_HANDLE_VALUE, "Cannot lock a pending binding");
+                rejects([&] { store.remove(); }, "A locked pending binding must block removal");
+            }
+            require(store.load() == std::optional<ble::BindingRecord>{second} &&
+                std::filesystem::exists(pending) && std::filesystem::exists(otherPending),
+                "A blocked removal must leave the original and pending bindings intact");
+            store.remove();
+            require(!store.load() && !std::filesystem::exists(pending) && !std::filesystem::exists(otherPending),
+                "Removal must delete the stored binding and all known pending files");
+            require(std::filesystem::exists(unknown), "Removal must preserve unknown filenames");
+            require(std::filesystem::remove(unknown), "Cannot remove unknown-name fixture");
+        }
         {
             std::ofstream file(path, std::ios::binary);
             file.write(reinterpret_cast<const char*>(unsupported.data()), static_cast<std::streamsize>(unsupported.size()));
@@ -107,6 +179,33 @@ int main() {
         }
         rejects([&] { static_cast<void>(store.load()); }, "Corrupt storage must be an error, not unregistered");
         store.remove();
+        store.remove();
+        {
+            const auto pending = std::filesystem::path(path.wstring() + ble::kEnrollmentPendingSuffix +
+                L"0123456789abcdef0123456789abcdef");
+            store.save(first);
+            std::filesystem::rename(path, pending);
+            {
+                winrt::handle locked(CreateFileW(pending.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr));
+                require(locked.get() != INVALID_HANDLE_VALUE, "Cannot lock orphaned pending fixture");
+                rejects([&] { store.remove(); }, "Locked pending files must fail deletion even without a binding");
+            }
+            store.remove();
+            require(!std::filesystem::exists(pending), "Removal must delete pending files without a stored binding");
+            std::filesystem::create_directory(pending);
+            rejects([&] { store.remove(); }, "Known pending names with the wrong file type must block deletion");
+            require(std::filesystem::remove(pending), "Cannot remove wrong-type fixture");
+        }
+        ble::EnrollmentStore absent((directory / L"absent" / ble::kEnrollmentFileName).wstring());
+        absent.remove();
+        require(!std::filesystem::exists(directory / L"absent"), "Removal must not create a missing directory");
+        {
+            const auto link = directory / L"linked-binding";
+            std::filesystem::create_directory_symlink(directory, link);
+            ble::EnrollmentStore unsafe((link / ble::kEnrollmentFileName).wstring());
+            rejects([&] { unsafe.remove(); }, "Reparse-point directories must block deletion even if the binding is absent");
+            require(std::filesystem::remove(link), "Cannot remove test directory link");
+        }
         require(std::filesystem::remove(directory), "Test directory cleanup failed"); directory.clear();
         std::cout << "Binding storage tests passed\n";
         return 0;

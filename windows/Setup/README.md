@@ -59,6 +59,8 @@ Versions use `major.minor.patch.build`, compared numerically across all four par
 | Downgrade | Rejected. |
 | Uninstall | Confirm, clear password through the service, remove product binding and Windows components/integration. |
 
+The installer and runtime components normalize target SIDs and reject LocalSystem, LocalService and NetworkService, including aliases. Persisted installation and transaction records must contain canonical SID strings.
+
 The current installation schema is **5**, defined in [SetupContract.h](SetupContract.h). Unsupported schemas, incomplete installations and mismatched pending transactions are rejected. This tool does not migrate them; remove them with their own maintenance tool before a fresh installation. Windows system Bluetooth pairing is separate and is not removed by product binding removal or uninstall.
 
 Missing dependency manifests are rejected; no migration path is retained. Uninstall removes the saved password and product binding, so a fresh installation requires configuration again. Windows system Bluetooth pairing remains.

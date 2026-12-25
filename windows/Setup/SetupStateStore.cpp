@@ -70,6 +70,7 @@ std::optional<SetupTransactionState> SetupStateStore::readTransaction() const {
 }
 
 void SetupStateStore::writeTransaction(const SetupTransactionState& state) const {
+    validateTargetSid(state.targetSid);
     writeRegistryDword(HKEY_LOCAL_MACHINE, kWizardStateRegistryPath.c_str(), kOperationValueName, static_cast<DWORD>(state.operation));
     writeRegistryString(HKEY_LOCAL_MACHINE, kWizardStateRegistryPath.c_str(), kSourcePathValueName, state.sourcePath);
     writeRegistryString(HKEY_LOCAL_MACHINE, kWizardStateRegistryPath.c_str(), kInstalledVersionValueName, state.installedVersion);
@@ -99,6 +100,7 @@ void SetupStateStore::markTransactionRequiresReboot() const {
 }
 
 void SetupStateStore::writeCompletion(const CompletionRecord& record) const {
+    validateTargetSid(record.targetSid);
     // Commit all fields as one snapshot so observers never read a partially updated result.
     size_t bytes = kCompletionHeaderWords * kCompletionWordBytes;
     for (const auto& field : kCompletionTextFields) {
@@ -163,6 +165,7 @@ std::optional<CompletionRecord> SetupStateStore::readCompletion() const {
         offset += n;
     }
     if (offset != bytes) throw ComponentError(L"Unexpected trailing completion snapshot data.");
+    validateTargetSid(record.targetSid);
     record.finished = (header[kCompletionFlagsWord] & kCompletionFinishedFlag) != 0;
     record.success = (header[kCompletionFlagsWord] & kCompletionSuccessFlag) != 0;
     return record;

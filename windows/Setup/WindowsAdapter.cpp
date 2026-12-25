@@ -531,20 +531,13 @@ void WindowsAdapter::removeProductData(const std::wstring& targetSid) const {
     const DWORD waited = WaitForSingleObject(raw, 0);
     if (waited != WAIT_OBJECT_0 && waited != WAIT_ABANDONED) throw ComponentError(L"Phone enrollment is being modified. Uninstall paused.");
     struct Lock { HANDLE h; ~Lock() { ReleaseMutex(h); } } lock{raw};
-    const auto directory = productDataDirectory();
-    if (std::filesystem::exists(directory)) {
-        for (const auto& entry : std::filesystem::directory_iterator(directory)) {
-            const auto name = entry.path().filename().wstring();
-            const std::wstring prefix = std::wstring(unlock_windows::system_ble::kEnrollmentFileName) +
-                unlock_windows::system_ble::kEnrollmentPendingSuffix;
-            const bool temporary = name.size() == prefix.size() + 32 && name.starts_with(prefix) &&
-                name.find_first_not_of(L"0123456789abcdef", prefix.size()) == std::wstring::npos;
-            if (name != unlock_windows::system_ble::kEnrollmentFileName && !temporary) continue;
-            const DWORD flags = GetFileAttributesW(entry.path().c_str());
-            if (flags == INVALID_FILE_ATTRIBUTES || (flags & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
-                throw ComponentError(L"Unsafe enrollment file; removal paused.");
-            deleteFileIfPresent(entry.path());
-        }
+    try {
+        using namespace unlock_windows;
+        const std::wstring name = system_ble::kEnrollmentFileName;
+        storage::removeProtectedFiles(productDataDirectory(), {name, name + system_ble::kEnrollmentPendingSuffix, L""},
+            storage::OtherFiles::preserve);
+    } catch (...) {
+        throw ComponentError(L"Could not remove the phone binding. " + std::wstring(winrt::to_message()));
     }
 }
 void WindowsAdapter::restartWindows() const {
