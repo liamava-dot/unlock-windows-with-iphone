@@ -597,6 +597,9 @@ public:
                 // an automatic retry after an explicit Unlock attempt.
                 const auto lidEpoch = automatic ? std::optional{gAutomaticUnlock.lidEpoch()} : std::nullopt;
                 if (!gAutomaticUnlock.consume(automatic, automaticUnlockEnabled(), console.locked)) return response;
+                // A wake can now start verification before the first status
+                // query. Make the event available before publishing the task.
+                if (automatic) credentialWake_.prepare(console.session);
                 queueTask(identity, console, {original, original.record}, false, lidEpoch);
                 if (!encodeAuthenticationStatus(authenticationStatus_, response.payload)) fail("authentication status encoding failed");
                 response.result = Result::success;
@@ -756,7 +759,8 @@ public:
                     authenticationStatus_.failure = AuthenticationFailure::none;
                     logAuthentication();
                 }
-                if (task_) task_->cancelled = true;
+                task_->cancelled = true;
+                wake_.notify_one();
                 response.payload = vault_.release(identity);
                 unlockProcess_ = std::move(client.process);
                 unlockHistory_.beginClaim(std::move(context), claimedNonce, client.pid, evidence.proximity.rssi);
@@ -852,6 +856,7 @@ private:
         grant_.reset();
         if (!task_) return;
         task_->cancelled = true;
+        wake_.notify_one();
         auto& status = task_->binding ? managementStatus_ : authenticationStatus_;
         if (status.stage == AuthenticationStage::consumed || status.stage == AuthenticationStage::completed) return;
         status.stage = AuthenticationStage::failed;
@@ -1104,20 +1109,17 @@ private:
                         connection->verifyCommunication();
                     }
                     else {
-                        const bool retainedWatcher = retainedSampler && retainedSampler->healthy();
-                        if (!retainedWatcher) {
+                        if (!retainedSampler || !retainedSampler->healthy()) {
                             if (retainedSampler) {
                                 try { retainedSampler->stop(); }
                                 catch (...) { OutputDebugStringW(L"Unhealthy RSSI watcher cleanup failed\n"); }
                                 retainedSampler.reset();
                             }
                             retainedSampler = std::make_shared<unlock_windows::system_ble::RssiSampler>(report);
-                            // The one-shot path arms the watcher after Session::connect()
-                            // has resolved the current endpoint/address/type.
                         }
                         sampler = retainedSampler;
                         unlock_windows::system_ble::verifyUnlockPresence(*connection, *sampler,
-                            task->started, task->deadline, task->change.candidate.threshold, report, retainedWatcher);
+                            task->started, task->deadline, task->change.candidate.threshold, report, /*sampleDuringConnect=*/true);
                     }
                     {
                         std::lock_guard lock(mutex_);
@@ -1157,17 +1159,21 @@ private:
                         }
                     }
                     while (!task->cancelled && !gStopping) {
+                        // Approval just validated this context. Let the offer
+                        // and claim IPC run before the next periodic refresh.
+                        // Both IPC paths still run expireRequest synchronously.
+                        {
+                            std::unique_lock lock(mutex_);
+                            if (task->cancelled || gStopping) break;
+                            wake_.wait_for(lock, std::chrono::milliseconds(20));
+                            if (task->cancelled || gStopping) break;
+                        }
                         connection->refresh();
                         sampler->updateTarget(connection->target());
-                        {
-                            std::lock_guard lock(mutex_);
-                            expireRequest(currentConsole());
-                            if (!task->cancelled) {
-                                const auto failure = unlockFailure();
-                                if (failure != AuthenticationFailure::none) rejectTask(failure);
-                            }
-                        }
-                        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                        std::lock_guard lock(mutex_);
+                        // With a published grant this includes unlockFailure().
+                        expireRequest(currentConsole());
+                        if (!task->cancelled && !grant_) rejectTask(AuthenticationFailure::cancelled);
                     }
                 } catch (const unlock_windows::system_ble::VerificationError& error) {
                     OutputDebugStringA(error.what());

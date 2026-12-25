@@ -803,7 +803,11 @@ struct PresenceSessionFixture {
         result.failure = unlock_windows::system_ble::communicationFailure(result, started, now);
         return result;
     }
-    void connect() { refresh(); if (onConnect) onConnect(); }
+    void connect(std::function<void(const unlock_windows::system_ble::ConnectionTarget&)> onBondVerified = {}) {
+        refresh();
+        if (onBondVerified) onBondVerified(current);
+        if (onConnect) onConnect();
+    }
     void refresh() const {
         if (now >= deadline) throw unlock_windows::system_ble::VerificationError(Failure::expired, "Fixture deadline");
         if (proof.failure != Failure::none)
@@ -1011,6 +1015,48 @@ void testPresenceRenewal() {
             [&] { return session.now; }, [&] { return [&] { ++waits; session.now += 20; }; });
         require(waits == 1 && verifications == 1 && sampler.samples->evidence(session.current).target == session.current,
             "a changed address requires a new sample without needless communication renewal");
+    }
+}
+
+void testConnectTimeSampling() {
+    using namespace unlock_windows::system_ble;
+    // The first advertisement arrives while the native session is opening.
+    // Only an unchanged target may use it after protected communication.
+    enum class Case { cold, diagnostic, rotated, stale, weak, disconnected, cancelled };
+    for (auto test : {Case::cold, Case::diagnostic, Case::rotated, Case::stale, Case::weak, Case::disconnected, Case::cancelled}) {
+        PresenceSessionFixture session;
+        PresenceSamplerFixture sampler{session};
+        sampler.recordSamples = false;
+        unsigned waits = 0, verifications = 0;
+        session.onConnect = [&] {
+            require(sampler.samples.has_value() == (test != Case::diagnostic), "wrong connect-time sampling boundary");
+            if (!sampler.samples) return;
+            const auto& target = session.current;
+            sampler.samples->record(target.address, target.addressType,
+                test == Case::stale ? session.started - 1 : session.now,
+                test == Case::weak ? kDefaultThreshold - 1 : kDefaultThreshold, session.now);
+            if (test == Case::rotated) ++session.current.address;
+            if (test == Case::disconnected) throw VerificationError(Failure::connectionLost, "session open failed");
+            if (test == Case::cancelled) session.proof.failure = Failure::cancelled;
+        };
+        session.onVerify = [&] { ++verifications; };
+        Failure failure = Failure::none;
+        try {
+            detail::verifyUnlockPresence(session, sampler, session.started, session.deadline, kDefaultThreshold, {},
+                [&] { return session.now; }, [&] {
+                    return [&] { ++waits; session.now += 20; sampler.recordSamples = true; };
+                }, std::nullopt, test != Case::diagnostic);
+        } catch (const VerificationError& error) { failure = error.reason; }
+        if (test == Case::disconnected || test == Case::cancelled) {
+            require(failure == (test == Case::cancelled ? Failure::cancelled : Failure::connectionLost) &&
+                verifications == 0 && waits == 0, "an early sample cannot rescue a failed connection");
+        } else if (test == Case::weak) {
+            require(failure == Failure::rssiTooLow && waits == 0 && verifications == 1,
+                "a weak first sample still rejects");
+        } else {
+            require(failure == Failure::none && verifications == 1 && waits == (test == Case::cold ? 0u : 1u),
+                "only the fresh same-target connect-time advertisement saves the next wait");
+        }
     }
 }
 
@@ -1236,6 +1282,7 @@ int main() {
     testCommunicationStateAndFreshness();
     testPresenceEvidenceInterleaving();
     testPresenceRenewal();
+    testConnectTimeSampling();
     testWarmRequestSampling();
     std::cout << "Saved credential protocol tests passed.\n";
     return EXIT_SUCCESS;

@@ -45,16 +45,24 @@ PresenceEvidence collectPresenceEvidence(const SessionType& session, const Sampl
 template<class SessionType, class SamplerType, class Clock, class PrepareWait>
 void verifyUnlockPresence(SessionType& session, SamplerType& sampler, std::uint64_t started,
     std::uint64_t deadline, int threshold, const std::function<void(const std::string&)>& report,
-    Clock clock, PrepareWait prepareWait, std::optional<ConnectionTarget> warmTarget = std::nullopt) {
+    Clock clock, PrepareWait prepareWait, std::optional<ConnectionTarget> warmTarget = std::nullopt,
+    bool sampleDuringConnect = false) {
     const auto log = [&](const std::string& message) { if (report) report(message); };
     log("Verify unlock presence; threshold=" + std::to_string(threshold) + " dBm");
     // A previously connected target can collect only new request-local
     // samples while current pairing/transport verification is in progress.
     // Reconcile the actual connected target before protected communication.
-    if (warmTarget) sampler.beginRequest(std::move(*warmTarget), started, report);
-    session.connect();
-    if (warmTarget) sampler.updateTarget(session.target());
-    else sampler.beginRequest(session.target(), started, report);
+    if (warmTarget) {
+        sampler.beginRequest(std::move(*warmTarget), started, report);
+        session.connect();
+    } else if (sampleDuringConnect) {
+        session.connect([&](const ConnectionTarget& target) { sampler.beginRequest(target, started, report); });
+    } else {
+        // Preserve the standalone diagnostic's post-connect measurement.
+        session.connect();
+        sampler.beginRequest(session.target(), started, report);
+    }
+    sampler.updateTarget(session.target());
     session.verifyCommunication([&sampler](const ConnectionTarget& target) { sampler.updateTarget(target); });
     bool waiting = false;
     for (;;) {
@@ -97,7 +105,7 @@ void verifyUnlockPresence(SessionType& session, SamplerType& sampler, std::uint6
 PresenceEvidence presenceEvidence(const Session& session, const RssiSampler& sampler);
 void verifyUnlockPresence(Session& session, RssiSampler& sampler, std::uint64_t started,
     std::uint64_t deadline, int threshold, const std::function<void(const std::string&)>& report = {},
-    bool retainedWatcher = false);
+    bool sampleDuringConnect = false);
 
 class PresenceAuthorization final {
 public:

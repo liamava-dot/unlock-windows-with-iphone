@@ -126,112 +126,49 @@ struct ApprovalWatch final {
     void run() noexcept {
         using namespace unlock_windows::saved_credential;
         HRESULT previousError = S_OK;
-        bool previousApproved = false;
+        auto previous = AuthenticationStage::idle;
         ULONGLONG nextWakeOpenAt = 0;
         try {
             while (WaitForSingleObject(stop, 0) == WAIT_TIMEOUT) {
                 const auto sampleStarted = GetTickCount64();
                 CallDiagnostics diagnostics;
-                SensitiveBytes request;
-                Packet reply;
-                HRESULT status = S_OK;
-                if (!encodeIdentity(identity, request)) {
-                    status = E_INVALIDARG;
-                } else if (!call(Operation::takeAutoSubmitOffer, std::move(request), reply, 250, &diagnostics)) {
-                    status = HRESULT_FROM_WIN32(diagnostics.win32Error);
-                } else if (reply.result != Result::success) {
-                    status = E_ACCESSDENIED;
-                } else if (!reply.payload.value.empty()) {
-                    AutoSubmitOffer received;
-                    if (!decodeAutoSubmitOffer(reply.payload.value.data(), reply.payload.value.size(), received)) {
-                        status = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
-                    } else {
-                        {
-                            std::lock_guard lock(mutex);
-                            offer = received;
-                        }
-                        if (!PostMessageW(window, kApprovalMessage, generation, 0)) {
-                            logAutoSubmitError(L"PostMessage", HRESULT_FROM_WIN32(GetLastError()));
-                            return;
-                        }
-                    }
-                }
+                unlock_windows::credential_provider::ApprovalRound round;
+                const auto query = [&](Operation operation, Packet& reply) -> HRESULT {
+                    SensitiveBytes request;
+                    if (!encodeIdentity(identity, request)) return E_INVALIDARG;
+                    if (!call(operation, std::move(request), reply, 250, &diagnostics))
+                        return HRESULT_FROM_WIN32(diagnostics.win32Error);
+                    return S_OK;
+                };
+                const auto status = unlock_windows::credential_provider::pollApproval(
+                    previous, automaticUnlockEnabled(), query, round);
                 if (FAILED(status) && status != previousError) {
                     logAutoSubmitError(L"approval query", status);
-                    if (diagnostics.stage != CallStage::none) {
-                        OutputDebugStringW(callStageName(diagnostics.stage));
-                    }
+                    if (diagnostics.stage != CallStage::none) OutputDebugStringW(callStageName(diagnostics.stage));
                 }
                 previousError = status;
-                SensitiveBytes statusRequest;
-                Packet statusReply;
-                std::wstring latest;
-                std::optional<AuthenticationStatus> latestStatus;
-                std::optional<AuthenticationStatus> startedAutomatically;
-                if (!encodeIdentity(identity, statusRequest)) {
-                    latest = L"Unlock with iPhone is temporarily unavailable. Use your PIN or password.";
-                    logAutoSubmitError(L"phone status identity encoding", E_INVALIDARG);
-                } else if (!call(Operation::verificationStatus, std::move(statusRequest), statusReply, 250, &diagnostics)) {
-                    latest = L"Unlock with iPhone is temporarily unavailable. Use your PIN or password.";
-                    logAutoSubmitError(L"phone authentication status", HRESULT_FROM_WIN32(diagnostics.win32Error));
-                } else if (statusReply.result == Result::success) {
-                    AuthenticationStatus received;
-                    if (!decodeAuthenticationStatus(statusReply.payload.value.data(), statusReply.payload.value.size(), received)) {
-                        latest = L"Unlock with iPhone is temporarily unavailable. Use your PIN or password.";
-                        logAutoSubmitError(L"phone status framing", HRESULT_FROM_WIN32(ERROR_INVALID_DATA));
-                    } else latestStatus = std::move(received);
-                } else {
-                    latest = L"Unlock with iPhone is temporarily unavailable. Use your PIN or password.";
-                }
-                if (FAILED(status)) latest = L"Unlock with iPhone is temporarily unavailable. Use your PIN or password.";
-                // The LocalSystem service permits an opt-in attempt after
-                // user sleep-resume or an observed display-off/on transition.
-                // Activating the sign-in screen or locking alone cannot arm it.
-                if (latestStatus &&
-                    (latestStatus->stage == AuthenticationStage::idle ||
-                     latestStatus->stage == AuthenticationStage::failed ||
-                     // A native sign-in leaves the previous request consumed.
-                     // The service's new display-wake ticket controls the next attempt.
-                     latestStatus->stage == AuthenticationStage::consumed ||
-                     latestStatus->stage == AuthenticationStage::completed) &&
-                    automaticUnlockEnabled()) {
-                    // Reuse the existing status poll so a new wake ticket
-                    // does not wait for a separate automatic-unlock timer.
-                    SensitiveBytes startRequest;
-                    Packet startReply;
-                    if (encodeIdentity(identity, startRequest) &&
-                        call(Operation::beginAutomaticVerification, std::move(startRequest),
-                            startReply, 250) && startReply.result == Result::success) {
-                        AuthenticationStatus started;
-                        if (decodeAuthenticationStatus(startReply.payload.value.data(),
-                                startReply.payload.value.size(), started) &&
-                            started.stage == AuthenticationStage::verifying) {
-                            startedAutomatically = started;
-                            latestStatus = std::move(started);
-                        }
-                    }
-                }
-                const auto stage = latestStatus ? latestStatus->stage : AuthenticationStage::idle;
+                const auto stage = round.stage();
                 const auto pollInterval = unlock_windows::credential_provider::approvalNextPollInterval(
-                    stage, previousApproved, SUCCEEDED(status) && reply.payload.value.empty());
-                previousApproved = stage == AuthenticationStage::approved;
-                // A verified status exchange let the service prepare the
-                // session-specific event. Failure or an older service keeps
-                // the existing timers, with infrequent open retries.
+                    stage, previous == AuthenticationStage::approved, SUCCEEDED(status) && round.emptyOffer);
+                previous = stage;
+                // Either a verified status query or an acknowledged automatic
+                // start prepares the optional event before its reply.
                 const auto now = GetTickCount64();
-                if (!queryWake && latestStatus && now >= nextWakeOpenAt) {
+                if (!queryWake && round.status && now >= nextWakeOpenAt) {
                     queryWake = openCredentialWake(session);
                     nextWakeOpenAt = now + 1000;
                 }
                 {
                     std::lock_guard lock(mutex);
-                    failure = latest;
+                    failure = FAILED(status)
+                        ? L"Unlock with iPhone is temporarily unavailable. Use your PIN or password." : L"";
                     sampledAt = sampleStarted;
-                    authenticationStatus = std::move(latestStatus);
-                    if (startedAutomatically) {
-                        automaticStarted = std::move(startedAutomatically);
+                    if (round.offer) offer = round.offer;
+                    if (round.automaticStarted) {
+                        automaticStarted = round.status;
                         automaticStartedAt = sampleStarted;
                     }
+                    authenticationStatus = std::move(round.status);
                 }
                 if (!PostMessageW(window, kApprovalMessage, generation, 0)) {
                     logAutoSubmitError(L"phone status PostMessage", HRESULT_FROM_WIN32(GetLastError()));

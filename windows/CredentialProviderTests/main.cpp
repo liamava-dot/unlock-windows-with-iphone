@@ -341,6 +341,65 @@ void testPasswordSerialization() {
     SecureZeroMemory(password, sizeof(password));
 }
 
+void testApprovalRounds() {
+    using namespace unlock_windows::saved_credential;
+    using namespace unlock_windows::credential_provider;
+    using Stage = AuthenticationStage;
+    using Op = Operation;
+    const auto runRound = [](Stage previous, bool enabled, bool ticket, Stage current, bool available,
+                             std::initializer_list<Op> expected) {
+        ApprovalRound round;
+        auto next = expected.begin();
+        const auto result = pollApproval(previous, enabled, [&](Op op, Packet& reply) -> HRESULT {
+            require(next != expected.end() && *next++ == op, "unexpected approval IPC");
+            if (op == Op::takeAutoSubmitOffer) {
+                if (available) require(encodeAutoSubmitOffer({{}, 101}, reply.payload), "offer fixture");
+            } else if (op == Op::beginAutomaticVerification && !ticket) {
+                reply.result = Result::rejected;
+            } else {
+                AuthenticationStatus status;
+                status.stage = op == Op::beginAutomaticVerification ? Stage::verifying : current;
+                if (status.stage != Stage::idle) {
+                    status.requestId = "12345678-1234-1234-1234-123456789abc";
+                    status.deadline = 200;
+                }
+                require(encodeAuthenticationStatus(status, reply.payload), "status fixture");
+            }
+            return S_OK;
+        }, round);
+        require(SUCCEEDED(result) && next == expected.end(), "approval IPC count mismatch");
+        return round;
+    };
+    for (auto previous : {Stage::idle, Stage::consumed, Stage::failed, Stage::completed}) {
+        const auto start = runRound(previous, true, true, Stage::idle, false, {Op::beginAutomaticVerification});
+        require(start.automaticStarted && start.status && start.status->stage == Stage::verifying && !start.offer,
+            "only acknowledged wake starts enter waiting without status and offer round trips");
+    }
+    const auto idle = runRound(Stage::idle, false, false, Stage::idle, false, {Op::verificationStatus});
+    require(!idle.automaticStarted && !idle.offer, "manual mode cannot start a wake attempt");
+    const auto denied = runRound(Stage::idle, true, false, Stage::verifying, false,
+        {Op::beginAutomaticVerification, Op::verificationStatus});
+    require(!denied.automaticStarted && denied.stage() == Stage::verifying, "denied wake must preserve a manual attempt");
+    const auto offered = runRound(Stage::verifying, true, false, Stage::approved, true, {Op::takeAutoSubmitOffer});
+    require(offered.offer && offered.offer->expiresAt == 101 && !offered.automaticStarted,
+        "a real offer needs no trailing status round trip");
+    const auto manual = runRound(Stage::idle, false, false, Stage::approved, true,
+        {Op::verificationStatus, Op::takeAutoSubmitOffer});
+    require(manual.offer.has_value(), "fast manual approval must get its offer within the same round");
+    const auto race = runRound(Stage::verifying, true, false, Stage::approved, false,
+        {Op::takeAutoSubmitOffer, Op::verificationStatus});
+    require(!race.offer && race.emptyOffer && approvalNextPollInterval(race.stage(), false, race.emptyOffer) == 0,
+        "an approved status alone cannot become an offer");
+    const auto nextWake = runRound(Stage::approved, true, true, Stage::consumed, false,
+        {Op::takeAutoSubmitOffer, Op::verificationStatus, Op::beginAutomaticVerification});
+    require(nextWake.automaticStarted && !nextWake.offer, "new activation after consumption must not wait on idle polling");
+    ApprovalRound malformed;
+    require(FAILED(pollApproval(Stage::verifying, true, [](Op, Packet& reply) -> HRESULT {
+        reply.payload.value = {1};
+        return S_OK;
+    }, malformed)) && !malformed.offer && !malformed.automaticStarted, "malformed offer must fail closed");
+}
+
 void testAutomaticUnlockEvents() {
     using unlock_windows::saved_credential::AutomaticUnlockState;
     using Event = unlock_windows::saved_credential::AutomaticUnlockEvent;
@@ -493,6 +552,7 @@ void run() {
     require(approvalNextPollInterval(AuthenticationStage::verifying, false, true) == 100 &&
         approvalNextPollInterval(AuthenticationStage::idle, false, true) == 500,
         "other stages keep the normal cadence");
+    testApprovalRounds();
     testAutomaticUnlockEvents();
     testCredentialWake();
     const auto comResult = CoInitializeEx(nullptr, COINIT_MULTITHREADED);

@@ -191,7 +191,7 @@ struct Session::State final : std::enable_shared_from_this<State> {
         watch.watcher.Start();
     }
 
-    void open() {
+    void open(const std::function<void(const ConnectionTarget&)>& onBondVerified = {}) {
         report("Verify paired BLE endpoint and protected communication");
         report("Requested target; BLEId=" + winrt::to_string(endpointId));
         if (!bleWatch.watcher) watchEndpoint();
@@ -224,6 +224,9 @@ struct Session::State final : std::enable_shared_from_this<State> {
             invalidate(Failure::bondRejected, "Authenticated Secure Connections bond required");
             throw VerificationError(Failure::bondRejected, "Authenticated Secure Connections bond required");
         }
+        // Start request-local scanning before the cold GATT session is ready.
+        // No operation is in flight if starting the watcher fails.
+        if (onBondVerified) onBondVerified(target());
         if (session) return;
         session = await(GattSession::FromDeviceIdAsync(device.BluetoothDeviceId()), "GattSession::FromDeviceIdAsync");
         if (!session || !session.CanMaintainConnection())
@@ -546,7 +549,10 @@ Session::~Session() {
     try { state_->close(); }
     catch (...) { OutputDebugStringW(L"System BLE cleanup failed\n"); }
 }
-void Session::connect() { state_->check("BLE connection start"); state_->open(); }
+void Session::connect(std::function<void(const ConnectionTarget&)> onBondVerified) {
+    state_->check("BLE connection start");
+    state_->open(onBondVerified);
+}
 void Session::verifyCommunication(std::function<void(const ConnectionTarget&)> targetChanged) {
     state_->verifyCommunication(targetChanged);
 }

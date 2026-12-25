@@ -28,13 +28,22 @@ struct RssiSampler::State final {
     std::uint64_t beforeRequest = 0, beforeTarget = 0, stale = 0, outOfOrder = 0;
     std::uint64_t invalidSignal = 0, invalidTimestamp = 0, targetUpdates = 0, physicalTargetResets = 0;
     bool failed = false;
-    State(ConnectionTarget target, std::function<void(const std::string&)> report)
-        : samples(std::move(target), 0), reporter(std::move(report)) { samples.endRequest(); }
+    State(ConnectionTarget target, std::function<void(const std::string&)> report, std::uint64_t started)
+        : samples(std::move(target), started), reporter(std::move(report)),
+          requestStartedAt(started), lastRequestStartedAt(started) {
+        // Start() may deliver an advertisement before it returns. Only a
+        // foreground request has a timestamp boundary when we install callbacks.
+        if (!started) samples.endRequest();
+    }
 };
 
 void RssiSampler::startBackground(ConnectionTarget target) {
+    startWatcher(std::move(target), 0);
+}
+
+void RssiSampler::startWatcher(ConnectionTarget target, std::uint64_t started) {
     if (state_) throw VerificationError(Failure::internalError, "RSSI sampler already started");
-    state_ = std::make_shared<State>(std::move(target), reporter_);
+    state_ = std::make_shared<State>(std::move(target), reporter_, started);
     const std::weak_ptr<State> weak = state_;
     const auto startAt = GetTickCount64();
     try {
@@ -124,7 +133,9 @@ void RssiSampler::beginRequest(ConnectionTarget target, std::uint64_t started,
     std::function<void(const std::string&)> report) {
     if (!state_) {
         if (report) reporter_ = std::move(report);
-        startBackground(target);
+        startWatcher(std::move(target), started);
+        if (!healthy()) throw VerificationError(Failure::rssiUnavailable, "RSSI advertisement watcher is unavailable");
+        return;
     }
     std::string message;
     std::function<void(const std::string&)> notify;

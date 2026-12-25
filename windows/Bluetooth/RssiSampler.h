@@ -122,6 +122,7 @@ public:
     void endRequest();
     void stop();
 private:
+    void startWatcher(ConnectionTarget target, std::uint64_t started);
     struct State;
     std::shared_ptr<State> state_;
     std::function<void(const std::string&)> reporter_;

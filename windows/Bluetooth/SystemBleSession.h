@@ -80,7 +80,7 @@ public:
     void prepare(std::uint64_t started, std::function<bool()> valid);
     void beginRequest(std::uint64_t started, std::function<bool()> valid);
     void endRequest();
-    void connect();
+    void connect(std::function<void(const ConnectionTarget&)> onBondVerified = {});
     void verifyCommunication(std::function<void(const ConnectionTarget&)> targetChanged = {});
     void refresh();
     void close();
@@ -89,7 +89,7 @@ public:
     CommunicationEvidence evidence() const;
     CommunicationEvidence evidence(const ConnectionTarget& expected) const;
     ConnectionTarget target() const;
-    // Only a scheduling hint for an existing warm scanner; never proof.
+    // Only a scheduling hint for request-local sampling, never proof.
     std::optional<ConnectionTarget> readySamplingTarget() const;
 private:
     struct State;
