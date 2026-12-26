@@ -101,8 +101,13 @@ public:
     void signal(DWORD session) noexcept {
         try {
             std::lock_guard lock(mutex_);
-            if (session == session_ && event_.value && !SetEvent(event_.value))
-                OutputDebugStringW(L"[SavedCredential] query wake signal failed; retain polling\n");
+            if (session != session_) return;
+            if (event_.value && SetEvent(event_.value)) return;
+            // A missed notification permits one new attempt on the next
+            // verified query. Idle polling cannot cause a retry loop.
+            if (event_.value) OutputDebugStringW(L"[SavedCredential] query wake signal failed; retain polling\n");
+            event_ = Handle{};
+            session_ = 0xffffffff;
         } catch (...) { OutputDebugStringW(L"[SavedCredential] query wake signal failed\n"); }
     }
 
@@ -927,9 +932,31 @@ private:
             std::optional<unlock_windows::system_ble::BindingRecord> retainedBinding;
             std::optional<Console> retainedConsole;
             ULONGLONG retainedGeneration = 0;
+            std::optional<unlock_windows::system_ble::ConnectionTarget> reconnectHint;
+            const auto samePhone = [&](const unlock_windows::system_ble::BindingRecord& binding, DWORD session,
+                                       const std::wstring& sid, LUID logon) {
+                return retainedBinding && *retainedBinding == binding && retainedConsole &&
+                    retainedConsole->session == session && retainedConsole->sid == sid &&
+                    retainedConsole->logonId.LowPart == logon.LowPart && retainedConsole->logonId.HighPart == logon.HighPart;
+            };
             unlock_windows::system_ble::PreparationState preparation;
             std::string backgroundError;
-            const auto closeConnection = [&] {
+            const auto closeConnection = [&](bool keepRadio = false) {
+                // Carry only a scan filter across transport teardown. No signal
+                // value, timestamp, Windows object or authorization survives.
+                if (!keepRadio) reconnectHint.reset();
+                else if (retained) {
+                    reconnectHint.reset();
+                    if (retained->healthy()) {
+                        try {
+                            auto radio = retained->target();
+                            radio.revision = 0;
+                            if (radio.address) reconnectHint = std::move(radio);
+                        } catch (...) {
+                            OutputDebugStringW(L"BLE reconnect filter unavailable; use normal connection setup\n");
+                        }
+                    }
+                }
                 if (retainedSampler) {
                     try { retainedSampler->stop(); }
                     catch (...) { OutputDebugStringW(L"RSSI background watcher cleanup failed\n"); }
@@ -996,14 +1023,15 @@ private:
                                 }
                             }
                         }
-                        const bool sameContext = desired && retainedBinding == desired && retainedConsole && console &&
-                            retainedGeneration == generation && retainedConsole->session == console->session &&
-                            retainedConsole->sid == console->sid && retainedConsole->logonId.LowPart == console->logonId.LowPart &&
-                            retainedConsole->logonId.HighPart == console->logonId.HighPart;
-                        if (!sameContext) {
-                            closeConnection();
-                            retainedBinding = desired;
-                            retainedConsole = console;
+                        const bool same = desired && console &&
+                            samePhone(*desired, console->session, console->sid, console->logonId);
+                        if (!same || retainedGeneration != generation) {
+                            const bool asleep = !desired && gSuspended;
+                            closeConnection(asleep || same);
+                            if (!asleep) {
+                                retainedBinding = desired;
+                                retainedConsole = console;
+                            }
                             retainedGeneration = generation;
                             preparation.reset();
                             backgroundError.clear();
@@ -1033,6 +1061,12 @@ private:
                         if (retained && !retained->healthy()) {
                             closeConnection();
                             preparation.fail();
+                        }
+                        // If the request interrupted preparation, let it arm the
+                        // watcher itself so the first callback is not discarded.
+                        {
+                            std::lock_guard lock(mutex_);
+                            if (task_ || stopping_ || gStopping) continue;
                         }
                         // Scan only while the configured Windows session is
                         // locked. This warms the OS watcher before the user
@@ -1076,11 +1110,10 @@ private:
                 std::shared_ptr<unlock_windows::system_ble::Session> connection;
                 std::shared_ptr<unlock_windows::system_ble::RssiSampler> sampler;
                 try {
-                    if (preparation.failed() || !retainedBinding || *retainedBinding != task->change.candidate ||
-                        !retainedConsole || retainedConsole->session != task->session ||
-                        retainedConsole->sid != task->identity.sid || retainedConsole->logonId.LowPart != task->logonId.LowPart ||
-                        retainedConsole->logonId.HighPart != task->logonId.HighPart ||
-                        retainedGeneration != gConnectionGeneration.load()) closeConnection();
+                    const bool same = samePhone(task->change.candidate, task->session, task->identity.sid, task->logonId);
+                    if (preparation.failed() || !same || retainedGeneration != gConnectionGeneration.load())
+                        closeConnection(same && !preparation.failed() && !task->binding);
+                    if (task->binding) reconnectHint.reset();
                     preparation.reset();
                     backgroundError.clear();
                     if (!retained) {
@@ -1114,7 +1147,8 @@ private:
                         }
                         sampler = retainedSampler;
                         unlock_windows::system_ble::verifyUnlockPresence(*connection, *sampler,
-                            task->started, task->deadline, task->change.candidate.threshold, report, /*sampleDuringConnect=*/true);
+                            task->started, task->deadline, task->change.candidate.threshold, report, /*sampleDuringConnect=*/true,
+                            std::exchange(reconnectHint, std::nullopt));
                     }
                     {
                         std::lock_guard lock(mutex_);

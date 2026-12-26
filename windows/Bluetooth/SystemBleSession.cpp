@@ -197,13 +197,22 @@ struct Session::State final : std::enable_shared_from_this<State> {
         watch.watcher.Start();
     }
 
-    void open(const std::function<void(const ConnectionTarget&)>& onBondVerified = {}) {
-        report("Verify paired BLE endpoint and protected communication");
-        report("Requested target; BLEId=" + winrt::to_string(endpointId));
-        if (!bleWatch.watcher) watchEndpoint();
-        // Start the independent, request-fresh query while the watcher enumerates.
-        // Drain it through await before any cancellation exit from the watcher wait.
-        const auto paired = await(pairedEndpoints(), "paired BLE endpoint enumeration");
+    using PairedQuery = IAsyncOperation<DeviceInformationCollection>;
+    static PairedQuery queryPaired() { return pairedEndpoints(); }
+    static void cancelAndDrain(const PairedQuery& pending) noexcept {
+        try { pending.Cancel(); }
+        catch (...) { OutputDebugStringW(L"Paired query cancellation failed; waiting for completion\n"); }
+        // No completion handler was installed yet. Keep the worker occupied
+        // until the outstanding operation reaches a terminal state.
+        try {
+            detail::waitWhileStarted(pending, AsyncStatus::Started, [] {}, [] {
+                OutputDebugStringW(L"Paired query completion notification unavailable\n");
+            });
+        } catch (...) { OutputDebugStringW(L"Paired query status unavailable during cleanup\n"); }
+    }
+
+    DeviceInformation confirmPaired(const PairedQuery& pending) {
+        const auto paired = await(pending, "paired BLE endpoint enumeration");
         auto nextReport = GetTickCount64();
         for (;;) {
             const auto observed = stateChanged.generation();
@@ -223,17 +232,34 @@ struct Session::State final : std::enable_shared_from_this<State> {
         if (!ble.Pairing().IsPaired())
             throw VerificationError(Failure::associationInvalid, "Bound BLE endpoint is no longer paired");
         report("Paired BLE endpoint matched; BLEId=" + winrt::to_string(ble.Id()));
-        if (!device) device = await(BluetoothLEDevice::FromIdAsync(ble.Id()), "BluetoothLEDevice::FromIdAsync");
-        if (!device) throw VerificationError(Failure::connectionLost, "BLE endpoint unavailable");
-        auto bond = device.DeviceInformation().Pairing();
-        report("BLE bond IsPaired=" + std::to_string(bond.IsPaired()) +
-            " protectionLevel=" + std::to_string(static_cast<int>(bond.ProtectionLevel())) +
-            " secureConnectionsUsedForPairing=" + std::to_string(device.WasSecureConnectionUsedForPairing()));
-        if (!bond.IsPaired() || bond.ProtectionLevel() != DevicePairingProtectionLevel::EncryptionAndAuthentication ||
-            !device.WasSecureConnectionUsedForPairing()) {
+        return ble;
+    }
+
+    void verifyBond() {
+        check("authenticated BLE pairing");
+        const auto bond = device.DeviceInformation().Pairing();
+        const auto paired = bond.IsPaired();
+        const auto protection = bond.ProtectionLevel();
+        const auto secure = device.WasSecureConnectionUsedForPairing();
+        report("BLE bond IsPaired=" + std::to_string(paired) +
+            " protectionLevel=" + std::to_string(static_cast<int>(protection)) +
+            " secureConnectionsUsedForPairing=" + std::to_string(secure));
+        if (!paired || protection != DevicePairingProtectionLevel::EncryptionAndAuthentication || !secure) {
             invalidate(Failure::bondRejected, "Authenticated Secure Connections bond required");
             throw VerificationError(Failure::bondRejected, "Authenticated Secure Connections bond required");
         }
+    }
+
+    void open(const std::function<void(const ConnectionTarget&)>& onBondVerified = {}) {
+        report("Verify paired BLE endpoint and protected communication");
+        report("Requested target; BLEId=" + winrt::to_string(endpointId));
+        if (!bleWatch.watcher) watchEndpoint();
+        // Start the independent, request-fresh query while the watcher enumerates.
+        // Drain it through await before any cancellation exit from the watcher wait.
+        const auto ble = confirmPaired(queryPaired());
+        if (!device) device = await(BluetoothLEDevice::FromIdAsync(ble.Id()), "BluetoothLEDevice::FromIdAsync");
+        if (!device) throw VerificationError(Failure::connectionLost, "BLE endpoint unavailable");
+        verifyBond();
         // Start request-local scanning before the cold GATT session is ready.
         // No operation is in flight if starting the watcher fails.
         if (onBondVerified) onBondVerified(target());
@@ -368,7 +394,7 @@ struct Session::State final : std::enable_shared_from_this<State> {
         if (device.ConnectionStatus() == BluetoothConnectionStatus::Connected && (!cccd || changed)) discover();
     }
 
-    void protectedCommunication() {
+    std::optional<CommunicationEvidence> protectedCommunication() {
         check("protected live verification");
         subscribed = true;
         gatt(await(source.WriteClientCharacteristicConfigurationDescriptorWithResultAsync(GattClientCharacteristicConfigurationDescriptorValue::Notify), "protected CCCD subscription"));
@@ -384,15 +410,15 @@ struct Session::State final : std::enable_shared_from_this<State> {
         check("protected verification publication");
         {
             std::lock_guard lock(mutex);
-            if (structureRevision != revision) return;
-            proof.communicationAt = verifiedAt;
-            proof.revision = revision;
+            if (structureRevision != revision) return std::nullopt;
+            // Changes after the completed exchange must invalidate the request
+            // even if the paired endpoint query is still outstanding.
             preparing = false;
+            return CommunicationEvidence{Failure::none, verifiedAt, revision};
         }
-        report("Protected verification complete; request evidence stable");
     }
 
-    void verifyCommunication(const std::function<void(const ConnectionTarget&)>& targetChanged) {
+    CommunicationEvidence exchange(const std::function<void(const ConnectionTarget&)>& targetChanged) {
         check("BLE request start");
         if (!session) throw VerificationError(Failure::internalError, "Connect BLE before protected communication verification");
         if (device.ConnectionStatus() != BluetoothConnectionStatus::Connected || session.SessionStatus() != GattSessionStatus::Active) {
@@ -419,8 +445,9 @@ struct Session::State final : std::enable_shared_from_this<State> {
             // Synchronize RSSI identity as soon as the current GATT structure
             // is known, rather than waiting for the entire protected exchange.
             if (targetChanged) targetChanged(target());
-            try { protectedCommunication(); }
-            catch (const VerificationError& error) {
+            try {
+                if (const auto candidate = protectedCommunication()) return *candidate;
+            } catch (const VerificationError& error) {
                 if (error.reason != Failure::protectedOperationFailed || !preparationChanged()) throw;
                 report(std::string("Protected preparation invalidated by GATT services change: ") + error.what());
             } catch (const hresult_error& error) {
@@ -435,18 +462,40 @@ struct Session::State final : std::enable_shared_from_this<State> {
                             ": " + winrt::to_string(error.message())).c_str());
                 }
             }
-            bool stable;
-            { std::lock_guard lock(mutex); stable = !preparing; }
-            if (stable) break;
             report("GATT services changed during protected preparation; rediscover within original deadline");
             unsubscribe();
             discardStructure();
         }
+    }
+
+    void publish(const CommunicationEvidence& candidate) {
         refresh();
-        std::lock_guard lock(mutex);
-        const auto result = currentEvidenceLocked();
-        if (result.failure != Failure::none)
-            throw VerificationError(result.failure, "Protected communication evidence rejected");
+        {
+            std::lock_guard lock(mutex);
+            checkLocked("protected verification publication");
+            if (candidate.revision != revision || preparing)
+                throw VerificationError(Failure::protectedOperationFailed, "GATT changed before publication");
+            proof = candidate;
+            const auto result = currentEvidenceLocked();
+            if (result.failure != Failure::none)
+                throw VerificationError(result.failure, "Protected communication evidence rejected");
+        }
+        report("Protected verification complete; request evidence stable");
+    }
+
+    void verifyWithHint(const std::function<void(const ConnectionTarget&)>& targetChanged) {
+        check("BLE unlock connection");
+        if (session && device && bleWatch.ready && device.ConnectionStatus() == BluetoothConnectionStatus::Connected &&
+            session.SessionStatus() == GattSessionStatus::Active) {
+            targetChanged(target());
+            publish(detail::verifyRetained(*this, targetChanged));
+        } else {
+            // A radio hint can outlive the transport. Re-establish the full
+            // paired connection and reconcile the radio as soon as available.
+            open(targetChanged);
+            targetChanged(target());
+            publish(exchange(targetChanged));
+        }
     }
 
     // Caller holds mutex; time freshness belongs to evidence consumers.
@@ -489,7 +538,7 @@ struct Session::State final : std::enable_shared_from_this<State> {
         try {
             // A retained radio can advertise during reconnection. The address
             // is only a scan hint. Pairing and live GATT checks still follow.
-            if (requestActive && device && session && !closing) return targetLocked();
+            if (requestActive && device && !closing) return targetLocked();
         } catch (const VerificationError&) { /* Retry via the normal connect path. */ }
         catch (const hresult_error&) { /* No warm target available. */ }
         return std::nullopt;
@@ -565,8 +614,11 @@ void Session::connect(std::function<void(const ConnectionTarget&)> onBondVerifie
     state_->check("BLE connection start");
     state_->open(onBondVerified);
 }
+void Session::verifyWithHint(std::function<void(const ConnectionTarget&)> targetChanged) {
+    state_->verifyWithHint(targetChanged);
+}
 void Session::verifyCommunication(std::function<void(const ConnectionTarget&)> targetChanged) {
-    state_->verifyCommunication(targetChanged);
+    state_->publish(state_->exchange(targetChanged));
 }
 void Session::prepare(std::uint64_t started, std::function<bool()> valid) { state_->prepare(started, std::move(valid)); }
 void Session::beginRequest(std::uint64_t started, std::function<bool()> valid) {

@@ -52,18 +52,21 @@ void verifyUnlockPresence(SessionType& session, SamplerType& sampler, std::uint6
     // A previously connected target can collect only new request-local
     // samples while current pairing/transport verification is in progress.
     // Reconcile the actual connected target before protected communication.
+    const auto update = [&sampler](const ConnectionTarget& target) { sampler.updateTarget(target); };
     if (warmTarget) {
         sampler.beginRequest(std::move(*warmTarget), started, report);
-        session.connect();
-    } else if (sampleDuringConnect) {
-        session.connect([&](const ConnectionTarget& target) { sampler.beginRequest(target, started, report); });
+        session.verifyWithHint(update);
     } else {
-        // Preserve the standalone diagnostic's post-connect measurement.
-        session.connect();
-        sampler.beginRequest(session.target(), started, report);
+        if (sampleDuringConnect) {
+            session.connect([&](const ConnectionTarget& target) { sampler.beginRequest(target, started, report); });
+        } else {
+            // Preserve the standalone diagnostic's post-connect measurement.
+            session.connect();
+            sampler.beginRequest(session.target(), started, report);
+        }
+        update(session.target());
+        session.verifyCommunication(update);
     }
-    sampler.updateTarget(session.target());
-    session.verifyCommunication([&sampler](const ConnectionTarget& target) { sampler.updateTarget(target); });
     bool waiting = false;
     for (;;) {
         const auto wait = prepareWait();
@@ -89,7 +92,7 @@ void verifyUnlockPresence(SessionType& session, SamplerType& sampler, std::uint6
         if (rssiFailure(proof.proximity, proof.target, started, now, threshold) == Failure::none &&
             communicationFailure(proof.communication, started, now) == Failure::evidenceExpired) {
             log("RSSI available; renew expired protected communication evidence");
-            session.verifyCommunication([&sampler](const ConnectionTarget& target) { sampler.updateTarget(target); });
+            session.verifyCommunication(update);
             continue;
         }
         if (!waiting) {
@@ -105,7 +108,7 @@ void verifyUnlockPresence(SessionType& session, SamplerType& sampler, std::uint6
 PresenceEvidence presenceEvidence(const Session& session, const RssiSampler& sampler);
 void verifyUnlockPresence(Session& session, RssiSampler& sampler, std::uint64_t started,
     std::uint64_t deadline, int threshold, const std::function<void(const std::string&)>& report = {},
-    bool sampleDuringConnect = false);
+    bool sampleDuringConnect = false, std::optional<ConnectionTarget> reconnectHint = std::nullopt);
 
 class PresenceAuthorization final {
 public:

@@ -10,11 +10,14 @@ PresenceEvidence presenceEvidence(const Session& session, const RssiSampler& sam
 }
 
 void verifyUnlockPresence(Session& session, RssiSampler& sampler, std::uint64_t started,
-    std::uint64_t deadline, int threshold, const std::function<void(const std::string&)>& report, bool sampleDuringConnect) {
+    std::uint64_t deadline, int threshold, const std::function<void(const std::string&)>& report, bool sampleDuringConnect,
+    std::optional<ConnectionTarget> reconnectHint) {
+    auto target = sampleDuringConnect ? session.readySamplingTarget() : std::nullopt;
+    if (!target && sampleDuringConnect) target = std::move(reconnectHint);
     detail::verifyUnlockPresence(session, sampler, started, deadline, threshold, report,
         [] { return GetTickCount64(); }, [&sampler] {
             const auto observed = sampler.changeGeneration();
             return [&sampler, observed] { sampler.waitForChange(observed); };
-        }, sampleDuringConnect ? session.readySamplingTarget() : std::nullopt, sampleDuringConnect);
+        }, std::move(target), sampleDuringConnect);
 }
 }

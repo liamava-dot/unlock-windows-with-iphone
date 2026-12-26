@@ -129,6 +129,7 @@ struct ApprovalWatch final {
         using namespace unlock_windows::saved_credential;
         HRESULT previousError = S_OK;
         ULONGLONG nextWakeOpenAt = 0;
+        bool verifying = false;
         try {
             while (WaitForSingleObject(stop, 0) == WAIT_TIMEOUT) {
                 const auto sampleStarted = GetTickCount64();
@@ -150,7 +151,10 @@ struct ApprovalWatch final {
                 previousError = status;
                 const auto pollInterval = round.pollInterval();
                 const auto now = GetTickCount64();
-                if (!queryWake && SUCCEEDED(status) && now >= nextWakeOpenAt) {
+                const bool wasVerifying = verifying;
+                verifying = round.status && round.status->stage == AuthenticationStage::verifying;
+                // A real request may just have recovered the optional signal.
+                if (!queryWake && SUCCEEDED(status) && (now >= nextWakeOpenAt || (verifying && !wasVerifying))) {
                     queryWake = openCredentialWake(session);
                     nextWakeOpenAt = now + 1000;
                 }

@@ -48,6 +48,25 @@ struct ConnectionTarget final {
 
 namespace detail {
 class ChangeNotification;
+// A retained, monitored link already has a verified endpoint. Check its
+// current bond before touching GATT, and overlap only the fresh list query.
+// The exchange stays provisional until the list and final bond both pass.
+template<class Link, class OnTarget>
+CommunicationEvidence verifyRetained(Link& link, const OnTarget& onTarget) {
+    link.verifyBond();
+    auto pending = link.queryPaired();
+    CommunicationEvidence candidate;
+    try {
+        candidate = link.exchange(onTarget);
+    } catch (...) {
+        link.cancelAndDrain(pending);
+        throw;
+    }
+    link.confirmPaired(pending);
+    link.verifyBond();
+    return candidate;
+}
+
 inline Failure communicationStateFailure(const CommunicationEvidence& proof, const ConnectionTarget& current,
     const ConnectionTarget* expected = nullptr) noexcept {
     if (proof.failure != Failure::none) return proof.failure;
@@ -83,6 +102,8 @@ public:
     void beginRequest(std::uint64_t started, std::function<bool()> valid);
     void endRequest();
     void connect(std::function<void(const ConnectionTarget&)> onBondVerified = {});
+    // Unlock only. The hint never selects a device or authorizes a request.
+    void verifyWithHint(std::function<void(const ConnectionTarget&)> targetChanged);
     void verifyCommunication(std::function<void(const ConnectionTarget&)> targetChanged = {});
     void refresh();
     void close();

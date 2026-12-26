@@ -828,6 +828,11 @@ struct PresenceSessionFixture {
         if (proof.failure != Failure::none)
             throw unlock_windows::system_ble::VerificationError(proof.failure, "Fixture invalidated");
     }
+    void verifyWithHint(const std::function<void(const unlock_windows::system_ble::ConnectionTarget&)>& update) {
+        connect(update);
+        update(current);
+        verifyCommunication(update);
+    }
     void verifyCommunication(std::function<void(const unlock_windows::system_ble::ConnectionTarget&)> targetChanged = {}) {
         refresh();
         if (targetChanged) targetChanged(current);
@@ -1126,6 +1131,112 @@ void testWarmRequestSampling() {
     }
 }
 
+void testRetainedOverlap() {
+    using namespace unlock_windows::system_ble;
+    enum class Case { ok, unpaired, lookupFailed, exchangeFailed, cancelled, missing, revoked };
+    struct Link {
+        Case test;
+        unsigned checks = 0, starts = 0, exchanges = 0, joins = 0, drains = 0;
+        bool pending = false;
+        void verifyBond() {
+            ++checks;
+            require(!pending, "the final bond check must follow the inventory check");
+            if (test == Case::unpaired || (test == Case::revoked && checks == 2))
+                throw VerificationError(Failure::bondRejected, "pairing rejected");
+        }
+        int queryPaired() {
+            require(checks == 1 && !starts, "check the live bond before starting the paired query");
+            ++starts;
+            if (test == Case::lookupFailed) throw VerificationError(Failure::associationInvalid, "lookup failed");
+            pending = true;
+            return 7;
+        }
+        CommunicationEvidence exchange(int revision) {
+            require(pending && !joins && !exchanges, "the live exchange must overlap the paired query");
+            ++exchanges;
+            if (test == Case::exchangeFailed) throw VerificationError(Failure::protectedOperationFailed, "GATT error");
+            if (test == Case::cancelled) throw VerificationError(Failure::cancelled, "cancel");
+            return {Failure::none, 100, static_cast<std::uint64_t>(revision)};
+        }
+        void confirmPaired(int query) {
+            require(query == 7 && pending && exchanges == 1, "join the original lookup after the exchange");
+            ++joins;
+            pending = false;
+            if (test == Case::missing) throw VerificationError(Failure::associationInvalid, "endpoint removed");
+        }
+        void cancelAndDrain(int query) {
+            require(query == 7 && pending, "drain only the unfinished lookup");
+            ++drains;
+            pending = false;
+        }
+    };
+    for (auto test : {Case::ok, Case::unpaired, Case::lookupFailed, Case::exchangeFailed, Case::cancelled,
+                      Case::missing, Case::revoked}) {
+        Link link{test};
+        Failure failure = Failure::none;
+        std::optional<CommunicationEvidence> proof;
+        try { proof = detail::verifyRetained(link, 9); }
+        catch (const VerificationError& error) { failure = error.reason; }
+        require(!link.pending, "no query may leak into a later request");
+        if (test == Case::ok) {
+            require(proof && proof->communicationAt == 100 && proof->revision == 9 && link.checks == 2 &&
+                link.joins == 1 && link.drains == 0, "return only fresh, fully checked communication");
+        } else {
+            require(!proof, "an incomplete or rejected lookup cannot publish a provisional exchange");
+            if (test == Case::unpaired || test == Case::revoked)
+                require(failure == Failure::bondRejected && link.exchanges == (test == Case::unpaired ? 0u : 1u),
+                    "a rejected initial or final bond must fail closed");
+            else if (test == Case::missing || test == Case::lookupFailed)
+                require(failure == Failure::associationInvalid && link.exchanges == (test == Case::missing ? 1u : 0u),
+                    "enumeration must succeed for every request");
+            else require(link.drains == 1 && !link.joins && failure == (test == Case::cancelled ?
+                Failure::cancelled : Failure::protectedOperationFailed), "cancel, drain and preserve the exchange failure");
+        }
+    }
+}
+
+void testReconnectHint() {
+    using namespace unlock_windows::system_ble;
+    using winrt::Windows::Devices::Bluetooth::BluetoothAddressType;
+    enum class Case { same, rotated, typeChanged, differentEndpoint, noBroadcast, expired, weak, rejected };
+    for (auto test : {Case::same, Case::rotated, Case::typeChanged, Case::differentEndpoint,
+                      Case::noBroadcast, Case::expired, Case::weak, Case::rejected}) {
+        PresenceSessionFixture session;
+        PresenceSamplerFixture sampler{session};
+        auto hint = session.current;
+        hint.revision = 0;
+        sampler.recordSamples = false;
+        unsigned waits = 0, exchanges = 0;
+        session.onConnect = [&] {
+            require(sampler.samples && !sampler.samples->evidence(hint).sampledAt,
+                "a filter may start a new scan but carries no previous sample");
+            if (test != Case::noBroadcast)
+                sampler.samples->record(hint.address, hint.addressType, session.now,
+                    test == Case::weak ? kDefaultThreshold - 1 : kDefaultThreshold, session.now);
+            if (test == Case::rotated) ++session.current.address;
+            if (test == Case::typeChanged) session.current.addressType = BluetoothAddressType::Public;
+            if (test == Case::differentEndpoint) session.current.endpointId = L"replacement";
+            if (test == Case::expired) session.now += kEvidenceLifetimeMs + 1;
+            if (test == Case::rejected) throw VerificationError(Failure::associationInvalid, "unpaired");
+        };
+        session.onVerify = [&] { ++exchanges; session.proof.communicationAt = session.now; };
+        Failure failure = Failure::none;
+        try {
+            detail::verifyUnlockPresence(session, sampler, session.started, session.deadline, kDefaultThreshold, {},
+                [&] { return session.now; }, [&] {
+                    return [&] { ++waits; session.now += 20; sampler.recordSamples = true; };
+                }, hint, true);
+        } catch (const VerificationError& error) { failure = error.reason; }
+        if (test == Case::rejected)
+            require(failure == Failure::associationInvalid && !exchanges, "a scan hint never authorizes a phone");
+        else if (test == Case::weak)
+            require(failure == Failure::rssiTooLow && !waits, "an early weak reading must reject immediately");
+        else
+            require(failure == Failure::none && exchanges == 1 && waits == (test == Case::same ? 0u : 1u),
+                "only a fresh broadcast from the reconciled endpoint can avoid waiting for another one");
+    }
+}
+
 struct EndpointFixture : winrt::implements<EndpointFixture, winrt::Windows::Devices::Enumeration::IDeviceInformation> {
     winrt::hstring endpointId;
     explicit EndpointFixture(winrt::hstring value) : endpointId(std::move(value)) {}
@@ -1305,6 +1416,8 @@ int main() {
     testPresenceRenewal();
     testConnectTimeSampling();
     testWarmRequestSampling();
+    testRetainedOverlap();
+    testReconnectHint();
     std::cout << "Saved credential protocol tests passed.\n";
     return EXIT_SUCCESS;
 }
