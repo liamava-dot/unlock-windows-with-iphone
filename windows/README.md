@@ -66,14 +66,6 @@ Use tray **Status… → Diagnostics**. Do not run a second build-tree tray alon
 
 The system BLE diagnostic uses a separate `SystemBleDiagnostic` target and shared `Bluetooth` definitions. It is not installed or built with the product and cannot unlock Windows. After an explicitly requested diagnostic build, use `--list` to obtain paired BLE IDs; the temporary service accepts `--service "BLE-ENDPOINT-ID" [RSSI-threshold] [--scan-mode passive|active]`. Omission selects passive scanning; the installed credential service also continues to use passive scanning.
 
-### Measure phone unlock on a real PC
-
-Open the standalone diagnostic without arguments (or with `--timing`) on the signed-in local desktop. Keep it open through the next lock, sleep or display-off cycle. This mode runs without elevation, starts no BLE scan, writes no files and makes no unlock requests. Close the console to stop. Run it with the old installation before updating and restart it for the new installation.
-
-Display and Sleep track the first observed display-on after display-off or user-resume signal during a lock until the Windows session-unlock notification. They exclude firmware latency before the signal and do not measure desktop rendering. The tool reads the installing user's non-sensitive unlock summary after the timer stops. A missing or stale phone result is skipped. If the current trace still includes request start, the tool also prints request-to-unlock time, including for manual attempts.
-
-Compare median and p95 across at least 20 successful cycles of each kind under the same settings. Keep the phone at the same distance and count failed or skipped cycles separately. Avoid clicking Unlock during automatic trials because human wait would affect that measurement.
-
 ### RSSI scanning comparison
 
 Build the standalone diagnostic explicitly from the repository root (with the build prerequisites above):
@@ -83,7 +75,7 @@ $env:UNLOCK_VS_DEV_CMD = 'auto'
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File windows/WindowsBuild.ps1 -InvokeMSBuild windows/MSBuild/UnlockSystemBleDiagnostic.vcxproj -TargetArchitecture x64 /restore /m /nologo /p:Configuration=Release
 ```
 
-The RSSI scanning comparison must run as the temporary LocalSystem service named `UnlockWindowsSystemBleDiagnostic`, not directly from an elevated console. Set its SCM ImagePath to one of these commands, replacing the executable and exact paired endpoint paths:
+The diagnostic must run as the temporary LocalSystem service named `UnlockWindowsSystemBleDiagnostic`, not directly from an elevated console. Set its SCM ImagePath to one of these commands, replacing the executable and exact paired endpoint paths:
 
 ```text
 "C:\path\unlock_system_ble_diagnostic.exe" --service "BLE-ENDPOINT-ID" -90 --scan-mode passive
