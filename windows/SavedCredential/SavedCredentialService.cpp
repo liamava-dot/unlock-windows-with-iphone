@@ -2,6 +2,7 @@
 // Modified by Liam on 27 Oct 2026
 
 #include <initguid.h>
+#include "../TokenUserSid.h"
 #include "SavedCredentialIpc.h"
 #include "CredentialWake.h"
 #include "AutomaticUnlock.h"
@@ -111,15 +112,12 @@ private:
     Handle event_;
 };
 
-std::vector<std::uint8_t> tokenInfo(const HANDLE token, const TOKEN_INFORMATION_CLASS field) {
+template<class T> T tokenInfo(HANDLE token, TOKEN_INFORMATION_CLASS field) {
+    T value{};
     DWORD bytes = 0;
-    GetTokenInformation(token, field, nullptr, 0, &bytes);
-    if (bytes == 0 || bytes > 64 * 1024) fail("saved credential token information size invalid");
-    std::vector<std::uint8_t> result(bytes);
-    if (!GetTokenInformation(token, field, result.data(), bytes, &bytes)) {
+    if (!GetTokenInformation(token, field, &value, sizeof(value), &bytes) || bytes != sizeof(value))
         fail("saved credential token information query failed");
-    }
-    return result;
+    return value;
 }
 
 std::wstring sidText(PSID sid) {
@@ -131,29 +129,14 @@ std::wstring sidText(PSID sid) {
 }
 
 std::wstring tokenSid(const HANDLE token) {
-    const auto bytes = tokenInfo(token, TokenUser);
-    if (bytes.size() < sizeof(TOKEN_USER)) fail("saved credential token SID missing");
-    return sidText(reinterpret_cast<const TOKEN_USER*>(bytes.data())->User.Sid);
-}
-
-DWORD tokenSession(const HANDLE token) {
-    const auto bytes = tokenInfo(token, TokenSessionId);
-    if (bytes.size() < sizeof(DWORD)) fail("saved credential token session missing");
-    DWORD value = 0;
-    std::memcpy(&value, bytes.data(), sizeof(value));
-    return value;
-}
-
-LUID tokenLogonId(const HANDLE token) {
-    const auto bytes = tokenInfo(token, TokenStatistics);
-    if (bytes.size() < sizeof(TOKEN_STATISTICS)) fail("saved credential token statistics missing");
-    return reinterpret_cast<const TOKEN_STATISTICS*>(bytes.data())->AuthenticationId;
+    unlock_windows::TokenUserSid user;
+    const auto sid = user.read(token);
+    if (!sid) fail("saved credential token SID missing");
+    return sidText(sid);
 }
 
 bool elevatedAdmin(const HANDLE token) {
-    const auto bytes = tokenInfo(token, TokenElevation);
-    if (bytes.size() < sizeof(TOKEN_ELEVATION) ||
-        reinterpret_cast<const TOKEN_ELEVATION*>(bytes.data())->TokenIsElevated == 0) return false;
+    if (!tokenInfo<TOKEN_ELEVATION>(token, TokenElevation).TokenIsElevated) return false;
     PSID administrators = nullptr;
     if (!ConvertStringSidToSidW(L"S-1-5-32-544", &administrators)) fail("saved credential Administrators SID unavailable");
     BOOL member = FALSE;
@@ -216,9 +199,9 @@ Client inspectClient(const HANDLE pipe) {
     }
     const auto processSid = tokenSid(processToken.value);
     client.userSid = tokenSid(pipeToken.value);
-    const LUID processLogon = tokenLogonId(processToken.value);
-    const LUID pipeLogon = tokenLogonId(pipeToken.value);
-    client.session = tokenSession(pipeToken.value);
+    const LUID processLogon = tokenInfo<TOKEN_STATISTICS>(processToken.value, TokenStatistics).AuthenticationId;
+    const LUID pipeLogon = tokenInfo<TOKEN_STATISTICS>(pipeToken.value, TokenStatistics).AuthenticationId;
+    client.session = tokenInfo<DWORD>(pipeToken.value, TokenSessionId);
     if (processSid != client.userSid || processSession != pipeSession ||
         client.session != processSession ||
         processLogon.LowPart != pipeLogon.LowPart ||
@@ -244,9 +227,9 @@ Console currentConsole() {
     if (result.session == 0xffffffff) fail("saved credential physical console unavailable");
     Handle userToken;
     if (!WTSQueryUserToken(result.session, &userToken.value)) fail("existing console user token unavailable");
-    if (tokenSession(userToken.value) != result.session) fail("console user token session differs");
+    if (tokenInfo<DWORD>(userToken.value, TokenSessionId) != result.session) fail("console user token session differs");
     result.sid = tokenSid(userToken.value);
-    result.logonId = tokenLogonId(userToken.value);
+    result.logonId = tokenInfo<TOKEN_STATISTICS>(userToken.value, TokenStatistics).AuthenticationId;
     struct SessionMemory final {
         LPWSTR value = nullptr;
         ~SessionMemory() { if (value) WTSFreeMemory(value); }
@@ -439,7 +422,9 @@ public:
                 snapshot_.reset();
             }
             gObservedConsoleSession = console.session;
-            if (unlockHistory_.pending() || unlockHistory_.summary())
+            // Finished history is display-only. Validate it on management reads
+            // and during maintenance, without decrypting it on every LogonUI poll.
+            if (unlockHistory_.pending() || (unlockHistory_.summary() && !requiresLogonUi(request.operation)))
                 refreshUnlockHistory(console, bindingSummary(), vault_.storedIdentity());
             expireRequest(console);
             if (client.session != console.session) return response;
@@ -1227,6 +1212,10 @@ private:
                     std::lock_guard lock(mutex_);
                     task->connection.reset();
                     task_.reset();
+                    // A new wake can arrive while the previous BLE operation drains.
+                    // Repoll immediately once the worker can accept the new ticket.
+                    if (gAutomaticUnlock.eligible(automaticUnlockEnabled(), true))
+                        credentialWake_.signal(gObservedConsoleSession.load());
                 }
             }
         } catch (...) {

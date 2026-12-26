@@ -600,6 +600,16 @@ void run() {
         ) == S_OK,
         "V2 user-array interface is missing"
     );
+    IUnknown* primary = nullptr;
+    IUnknown* secondary = nullptr;
+    require(provider->QueryInterface(IID_IUnknown, reinterpret_cast<void**>(&primary)) == S_OK &&
+        setUserArray->QueryInterface(IID_IUnknown, reinterpret_cast<void**>(&secondary)) == S_OK &&
+        primary && primary == secondary, "both provider interfaces must have the same COM identity");
+    primary->Release();
+    secondary->Release();
+    void* unsupported = provider;
+    require(setUserArray->QueryInterface(__uuidof(IClassFactory), &unsupported) == E_NOINTERFACE && !unsupported,
+        "a provider must never expose the class factory interface");
     TestUserArray users(L"S-1-5-21-1000-1000-1000-1001");
     require(
         setUserArray->SetUserArray(&users) == S_OK,

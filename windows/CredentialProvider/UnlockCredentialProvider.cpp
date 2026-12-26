@@ -25,6 +25,7 @@
 #include <system_error>
 #include <thread>
 #include <utility>
+#include <type_traits>
 #include <vector>
 
 #include <propkey.h>
@@ -191,13 +192,41 @@ struct ApprovalWatch final {
 std::atomic<ULONG> gObjectCount{0};
 std::atomic<ULONG> gServerLockCount{0};
 
-void objectCreated() noexcept {
-    gObjectCount.fetch_add(1, std::memory_order_relaxed);
-}
-
-void objectDestroyed() noexcept {
-    gObjectCount.fetch_sub(1, std::memory_order_relaxed);
-}
+// Both provider interfaces share one IUnknown and one DLL lifetime.
+template<class Derived, class Primary, class... Other>
+class ComObject : public Primary, public Other... {
+public:
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** object) override {
+        if (!object) return E_POINTER;
+        *object = nullptr;
+        if (IsEqualIID(iid, IID_IUnknown) || IsEqualIID(iid, __uuidof(Primary)))
+            *object = static_cast<Primary*>(this);
+        if constexpr (std::is_same_v<Primary, ICredentialProviderCredential2>) {
+            if (IsEqualIID(iid, __uuidof(ICredentialProviderCredential)))
+                *object = static_cast<ICredentialProviderCredential*>(this);
+        }
+        if constexpr (sizeof...(Other) != 0) {
+            const auto match = [&](auto* view) {
+                if (IsEqualIID(iid, __uuidof(*view))) *object = view;
+            };
+            (match(static_cast<Other*>(this)), ...);
+        }
+        if (!*object) return E_NOINTERFACE;
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return refs_.fetch_add(1, std::memory_order_relaxed) + 1; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const auto remaining = refs_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (!remaining) delete static_cast<Derived*>(this);
+        return remaining;
+    }
+protected:
+    ComObject() noexcept { gObjectCount.fetch_add(1, std::memory_order_relaxed); }
+    ~ComObject() { gObjectCount.fetch_sub(1, std::memory_order_relaxed); }
+private:
+    std::atomic<ULONG> refs_{1};
+};
 
 HRESULT copyString(const wchar_t* value, LPWSTR* output) noexcept {
     if (output == nullptr) {
@@ -248,142 +277,63 @@ std::wstring normalizedSid(std::wstring value) {
     return value;
 }
 
-HRESULT sessionString(
-    DWORD sessionId,
-    WTS_INFO_CLASS field,
-    std::wstring& value
-) {
-    LPWSTR buffer = nullptr;
+HRESULT sessionString(DWORD session, WTS_INFO_CLASS field, std::wstring& value) {
+    LPWSTR raw = nullptr;
     DWORD bytes = 0;
-    if (!WTSQuerySessionInformationW(
-            WTS_CURRENT_SERVER_HANDLE, sessionId, field, &buffer, &bytes
-        )) {
+    if (!WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, session, field, &raw, &bytes))
         return HRESULT_FROM_WIN32(GetLastError());
-    }
-    if (buffer == nullptr || bytes < sizeof(wchar_t) ||
-        bytes % sizeof(wchar_t) != 0 ||
-        buffer[bytes / sizeof(wchar_t) - 1] != L'\0' || buffer[0] == L'\0') {
-        if (buffer != nullptr) {
-            WTSFreeMemory(buffer);
-        }
-        return E_UNEXPECTED;
-    }
-    try {
-        value.assign(buffer);
-    } catch (const std::bad_alloc&) {
-        WTSFreeMemory(buffer);
-        return E_OUTOFMEMORY;
-    }
-    WTSFreeMemory(buffer);
+    std::unique_ptr<wchar_t, decltype(&WTSFreeMemory)> buffer(raw, WTSFreeMemory);
+    if (!raw || bytes < sizeof(wchar_t) || bytes % sizeof(wchar_t) ||
+        raw[bytes / sizeof(wchar_t) - 1] != L'\0' || !raw[0]) return E_UNEXPECTED;
+    value.assign(raw);
     return S_OK;
 }
 
-HRESULT activeConsoleUserSid(
-    std::wstring& sid,
-    DWORD* resolvedSessionId = nullptr,
-    std::wstring* sessionAccountName = nullptr,
-    const wchar_t** stage = nullptr
-) {
-    if (stage != nullptr) {
-        *stage = L"active-console-session";
-    }
-    const auto sessionId = WTSGetActiveConsoleSessionId();
-    if (sessionId == 0xffffffff) {
-        return HRESULT_FROM_WIN32(ERROR_NO_SUCH_LOGON_SESSION);
-    }
-    if (resolvedSessionId != nullptr) {
-        *resolvedSessionId = sessionId;
-    }
-    if (stage != nullptr) {
-        *stage = L"provider-process-session";
-    }
-    DWORD processSessionId = 0xffffffff;
-    if (!ProcessIdToSessionId(GetCurrentProcessId(), &processSessionId)) {
-        return HRESULT_FROM_WIN32(GetLastError());
-    }
-    if (processSessionId != sessionId) {
-        return E_ACCESSDENIED;
-    }
+HRESULT activeConsoleUserSid(std::wstring& sid, DWORD* resolvedSessionId, const wchar_t** stage = nullptr) try {
+    const auto step = [stage](const wchar_t* name) { if (stage) *stage = name; };
+    step(L"active-console-session");
+    const auto session = WTSGetActiveConsoleSessionId();
+    if (session == 0xffffffff) return HRESULT_FROM_WIN32(ERROR_NO_SUCH_LOGON_SESSION);
+    *resolvedSessionId = session;
+    step(L"provider-process-session");
+    DWORD processSession = 0xffffffff;
+    if (!ProcessIdToSessionId(GetCurrentProcessId(), &processSession)) return HRESULT_FROM_WIN32(GetLastError());
+    if (processSession != session) return E_ACCESSDENIED;
 
-    std::wstring userName;
-    if (stage != nullptr) {
-        *stage = L"session-user-name";
-    }
-    auto result = sessionString(sessionId, WTSUserName, userName);
-    if (FAILED(result)) {
-        return result;
-    }
-    std::wstring domainName;
-    if (stage != nullptr) {
-        *stage = L"session-domain-name";
-    }
-    result = sessionString(sessionId, WTSDomainName, domainName);
-    if (FAILED(result)) {
-        return result;
-    }
-    std::wstring accountName;
-    try {
-        accountName = domainName + L"\\" + userName;
-    } catch (const std::bad_alloc&) {
-        return E_OUTOFMEMORY;
-    }
-    if (sessionAccountName != nullptr) {
-        try {
-            *sessionAccountName = accountName;
-        } catch (const std::bad_alloc&) {
-            return E_OUTOFMEMORY;
-        }
-    }
-
-    DWORD sidBytes = 0;
-    if (stage != nullptr) {
-        *stage = L"account-sid-lookup";
-    }
-    DWORD referencedDomainChars = 0;
+    std::wstring user, domain;
+    step(L"session-user-name");
+    auto hr = sessionString(session, WTSUserName, user);
+    if (FAILED(hr)) return hr;
+    step(L"session-domain-name");
+    hr = sessionString(session, WTSDomainName, domain);
+    if (FAILED(hr)) return hr;
+    const auto account = domain + L"\\" + user;
+    step(L"account-sid-lookup");
+    // Use the Windows SID bound to avoid a second account lookup in the common case.
+    alignas(SID) BYTE buffer[SECURITY_MAX_SID_SIZE]{};
+    DWORD bytes = sizeof(buffer);
+    wchar_t referencedDomain[256]{};
+    DWORD chars = ARRAYSIZE(referencedDomain);
     SID_NAME_USE use{};
-    const auto sized = LookupAccountNameW(
-        nullptr, accountName.c_str(), nullptr, &sidBytes,
-        nullptr, &referencedDomainChars, &use
-    );
-    const auto sizingError = GetLastError();
-    if (sized || sizingError != ERROR_INSUFFICIENT_BUFFER || sidBytes == 0) {
-        return sized ? E_UNEXPECTED : HRESULT_FROM_WIN32(sizingError);
+    if (!LookupAccountNameW(nullptr, account.c_str(), buffer, &bytes, referencedDomain, &chars, &use)) {
+        const DWORD error = GetLastError();
+        if (error != ERROR_INSUFFICIENT_BUFFER || chars <= ARRAYSIZE(referencedDomain) || bytes > sizeof(buffer))
+            return HRESULT_FROM_WIN32(error);
+        std::vector<wchar_t> longerDomain(chars);
+        bytes = sizeof(buffer);
+        if (!LookupAccountNameW(nullptr, account.c_str(), buffer, &bytes, longerDomain.data(), &chars, &use))
+            return HRESULT_FROM_WIN32(GetLastError());
     }
-    std::vector<BYTE> sidBuffer;
-    std::vector<wchar_t> referencedDomain;
-    try {
-        sidBuffer.resize(sidBytes);
-        referencedDomain.resize(referencedDomainChars == 0 ? 1 : referencedDomainChars);
-    } catch (const std::bad_alloc&) {
-        return E_OUTOFMEMORY;
-    }
-    if (!LookupAccountNameW(
-            nullptr, accountName.c_str(), sidBuffer.data(), &sidBytes,
-            referencedDomain.data(), &referencedDomainChars, &use
-        )) {
-        return HRESULT_FROM_WIN32(GetLastError());
-    }
-    if (use != SidTypeUser) {
-        return E_UNEXPECTED;
-    }
-    if (stage != nullptr) {
-        *stage = L"sid-conversion";
-    }
-    LPWSTR rawSid = nullptr;
-    if (!ConvertSidToStringSidW(sidBuffer.data(), &rawSid)) {
-        return HRESULT_FROM_WIN32(GetLastError());
-    }
-    try {
-        sid.assign(rawSid);
-    } catch (const std::bad_alloc&) {
-        LocalFree(rawSid);
-        return E_OUTOFMEMORY;
-    }
-    LocalFree(rawSid);
-    if (stage != nullptr) {
-        *stage = L"complete";
-    }
+    if (use != SidTypeUser) return E_UNEXPECTED;
+    step(L"sid-conversion");
+    LPWSTR raw = nullptr;
+    if (!ConvertSidToStringSidW(buffer, &raw)) return HRESULT_FROM_WIN32(GetLastError());
+    std::unique_ptr<wchar_t, decltype(&LocalFree)> text(raw, LocalFree);
+    sid.assign(raw);
+    step(L"complete");
     return S_OK;
+} catch (const std::bad_alloc&) {
+    return E_OUTOFMEMORY;
 }
 
 HRESULT negotiatePackage(ULONG& identifier) noexcept {
@@ -442,50 +392,12 @@ HBITMAP createProviderLogo() noexcept {
         IMAGE_BITMAP, 0, 0, LR_CREATEDIBSECTION));
 }
 
-class UnlockCredential final : public ICredentialProviderCredential2 {
+class UnlockCredential final : public ComObject<UnlockCredential, ICredentialProviderCredential2> {
 public:
-    UnlockCredential() noexcept {
-        objectCreated();
-    }
-
-    UnlockCredential(const UnlockCredential&) = delete;
-    UnlockCredential& operator=(const UnlockCredential&) = delete;
-
     ~UnlockCredential() {
         if (events_ != nullptr) {
             events_->Release();
         }
-        objectDestroyed();
-    }
-
-    HRESULT STDMETHODCALLTYPE QueryInterface(
-        REFIID riid,
-        void** object
-    ) override {
-        if (object == nullptr) {
-            return E_POINTER;
-        }
-        *object = nullptr;
-        if (IsEqualIID(riid, IID_IUnknown) ||
-            IsEqualIID(riid, __uuidof(ICredentialProviderCredential)) ||
-            IsEqualIID(riid, __uuidof(ICredentialProviderCredential2))) {
-            *object = static_cast<ICredentialProviderCredential2*>(this);
-            AddRef();
-            return S_OK;
-        }
-        return E_NOINTERFACE;
-    }
-
-    ULONG STDMETHODCALLTYPE AddRef() override {
-        return refCount_.fetch_add(1, std::memory_order_relaxed) + 1;
-    }
-
-    ULONG STDMETHODCALLTYPE Release() override {
-        const auto remaining = refCount_.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (remaining == 0) {
-            delete this;
-        }
-        return remaining;
     }
 
     HRESULT STDMETHODCALLTYPE Advise(
@@ -782,7 +694,7 @@ public:
         DWORD consoleSessionId = 0xffffffff;
         const wchar_t* consoleIdentityStage = L"not-started";
         const auto consoleStatus = activeConsoleUserSid(
-            consoleSid, &consoleSessionId, nullptr, &consoleIdentityStage
+            consoleSid, &consoleSessionId, &consoleIdentityStage
         );
         if (FAILED(consoleStatus)) {
             wchar_t statusText[192]{};
@@ -984,7 +896,6 @@ public:
     }
 
 private:
-    std::atomic<ULONG> refCount_{1};
     enum class UiState { initial, waiting, submitting, failed };
     UiState uiState_ = UiState::initial;
     std::wstring errorText_;
@@ -1002,16 +913,10 @@ private:
         unlock_windows::saved_credential::kNonceSize>> serializedClaim_;
 };
 
-class UnlockCredentialProvider final : public ICredentialProvider,
-                                       public ICredentialProviderSetUserArray {
+class UnlockCredentialProvider final : public ComObject<UnlockCredentialProvider,
+    ICredentialProvider, ICredentialProviderSetUserArray> {
 public:
-    UnlockCredentialProvider() noexcept
-        : credential_(new (std::nothrow) UnlockCredential()) {
-        objectCreated();
-    }
-
-    UnlockCredentialProvider(const UnlockCredentialProvider&) = delete;
-    UnlockCredentialProvider& operator=(const UnlockCredentialProvider&) = delete;
+    UnlockCredentialProvider() noexcept : credential_(new (std::nothrow) UnlockCredential()) {}
 
     ~UnlockCredentialProvider() {
         provisioningWatch_.reset();
@@ -1023,45 +928,10 @@ public:
         if (credential_ != nullptr) {
             credential_->Release();
         }
-        objectDestroyed();
     }
 
     [[nodiscard]] bool ready() const noexcept {
         return credential_ != nullptr;
-    }
-
-    HRESULT STDMETHODCALLTYPE QueryInterface(
-        REFIID riid,
-        void** object
-    ) override {
-        if (object == nullptr) {
-            return E_POINTER;
-        }
-        *object = nullptr;
-        if (IsEqualIID(riid, IID_IUnknown) ||
-            IsEqualIID(riid, __uuidof(ICredentialProvider))) {
-            *object = static_cast<ICredentialProvider*>(this);
-            AddRef();
-            return S_OK;
-        }
-        if (IsEqualIID(riid, __uuidof(ICredentialProviderSetUserArray))) {
-            *object = static_cast<ICredentialProviderSetUserArray*>(this);
-            AddRef();
-            return S_OK;
-        }
-        return E_NOINTERFACE;
-    }
-
-    ULONG STDMETHODCALLTYPE AddRef() override {
-        return refCount_.fetch_add(1, std::memory_order_relaxed) + 1;
-    }
-
-    ULONG STDMETHODCALLTYPE Release() override {
-        const auto remaining = refCount_.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (remaining == 0) {
-            delete this;
-        }
-        return remaining;
     }
 
     HRESULT STDMETHODCALLTYPE SetUsageScenario(
@@ -1399,9 +1269,7 @@ private:
 
     HRESULT startWatching() {
         if (events_ == nullptr || !hasUserSid_ || consoleSessionId_ == 0xffffffff) return S_OK;
-        if (watch_ && watch_->session == consoleSessionId_ && watch_->identity.sid == identity_.sid &&
-            watch_->identity.qualifiedUserName == identity_.qualifiedUserName &&
-            IsEqualGUID(watch_->identity.providerId, identity_.providerId)) return S_OK;
+        if (watch_ && watch_->session == consoleSessionId_ && sameIdentity(watch_->identity, identity_)) return S_OK;
         stopWatching();
         try {
             auto watch = std::make_unique<ApprovalWatch>();
@@ -1459,7 +1327,6 @@ private:
         }
     }
 
-    std::atomic<ULONG> refCount_{1};
     UnlockCredential* credential_ = nullptr;
     ICredentialProviderEvents* events_ = nullptr;
     UINT_PTR adviseContext_ = 0;
@@ -1477,42 +1344,8 @@ private:
     std::optional<unlock_windows::saved_credential::AutoSubmitOffer> pendingAutomaticOffer_;
 };
 
-class ClassFactory final : public IClassFactory {
+class ClassFactory final : public ComObject<ClassFactory, IClassFactory> {
 public:
-    ClassFactory() noexcept {
-        objectCreated();
-    }
-
-    ~ClassFactory() {
-        objectDestroyed();
-    }
-
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** object) override {
-        if (object == nullptr) {
-            return E_POINTER;
-        }
-        *object = nullptr;
-        if (IsEqualIID(riid, IID_IUnknown) ||
-            IsEqualIID(riid, __uuidof(IClassFactory))) {
-            *object = static_cast<IClassFactory*>(this);
-            AddRef();
-            return S_OK;
-        }
-        return E_NOINTERFACE;
-    }
-
-    ULONG STDMETHODCALLTYPE AddRef() override {
-        return refCount_.fetch_add(1, std::memory_order_relaxed) + 1;
-    }
-
-    ULONG STDMETHODCALLTYPE Release() override {
-        const auto remaining = refCount_.fetch_sub(1, std::memory_order_acq_rel) - 1;
-        if (remaining == 0) {
-            delete this;
-        }
-        return remaining;
-    }
-
     HRESULT STDMETHODCALLTYPE CreateInstance(
         IUnknown* outer,
         REFIID riid,
@@ -1548,9 +1381,6 @@ public:
         }
         return S_OK;
     }
-
-private:
-    std::atomic<ULONG> refCount_{1};
 };
 
 } // namespace

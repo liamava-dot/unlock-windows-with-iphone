@@ -167,10 +167,8 @@ struct Session::State final : std::enable_shared_from_this<State> {
         report("BEGIN BLE paired watcher; AQS=" + winrt::to_string(selector));
         watch.watcher = DeviceInformation::CreateWatcher(selector, single_threaded_vector<hstring>({L"System.Devices.Aep.IsPaired"}),
             DeviceInformationKind::AssociationEndpoint);
-        auto* ready = &watch.ready;
-        auto* count = &watch.addedCount;
-        watch.added = watch.watcher.Added(auto_revoke, [weak, count](const auto&, const DeviceInformation&) {
-            if (const auto self = weak.lock()) ++*count;
+        watch.added = watch.watcher.Added(auto_revoke, [weak](const auto&, const DeviceInformation&) {
+            if (const auto self = weak.lock()) ++self->bleWatch.addedCount;
         });
         auto changed = [weak](const auto&, const DeviceInformationUpdate& item) {
             if (const auto self = weak.lock()) {
@@ -190,8 +188,8 @@ struct Session::State final : std::enable_shared_from_this<State> {
             if (const auto self = weak.lock(); self &&
                 item.Id() == self->endpointId) self->invalidate(Failure::associationInvalid, "DeviceWatcher Removed: bound BLE endpoint removed");
         });
-        watch.completed = watch.watcher.EnumerationCompleted(auto_revoke, [weak, ready](const auto&, const auto&) {
-            if (const auto self = weak.lock()) { *ready = true; self->stateChanged.notify(); }
+        watch.completed = watch.watcher.EnumerationCompleted(auto_revoke, [weak](const auto&, const auto&) {
+            if (const auto self = weak.lock()) { self->bleWatch.ready = true; self->stateChanged.notify(); }
         });
         watch.stopped = watch.watcher.Stopped(auto_revoke, [weak](const auto&, const auto&) {
             if (const auto self = weak.lock()) self->invalidate(Failure::associationInvalid, "DeviceWatcher Stopped: BLE pairing monitoring stopped");
@@ -203,6 +201,9 @@ struct Session::State final : std::enable_shared_from_this<State> {
         report("Verify paired BLE endpoint and protected communication");
         report("Requested target; BLEId=" + winrt::to_string(endpointId));
         if (!bleWatch.watcher) watchEndpoint();
+        // Start the independent, request-fresh query while the watcher enumerates.
+        // Drain it through await before any cancellation exit from the watcher wait.
+        const auto paired = await(pairedEndpoints(), "paired BLE endpoint enumeration");
         auto nextReport = GetTickCount64();
         for (;;) {
             const auto observed = stateChanged.generation();
@@ -217,7 +218,8 @@ struct Session::State final : std::enable_shared_from_this<State> {
             stateChanged.wait(observed);
         }
         report("BLE watcher initial enumeration completed");
-        const auto ble = uniqueEndpoint(await(pairedEndpoints(), "paired BLE endpoint enumeration"), hstring(endpointId));
+        check("paired BLE endpoint validation");
+        const auto ble = uniqueEndpoint(paired, hstring(endpointId));
         if (!ble.Pairing().IsPaired())
             throw VerificationError(Failure::associationInvalid, "Bound BLE endpoint is no longer paired");
         report("Paired BLE endpoint matched; BLEId=" + winrt::to_string(ble.Id()));
@@ -485,9 +487,9 @@ struct Session::State final : std::enable_shared_from_this<State> {
         check("request-local RSSI preparation");
         std::lock_guard lock(mutex);
         try {
-            if (requestActive && device && session && !closing &&
-                device.ConnectionStatus() == BluetoothConnectionStatus::Connected &&
-                session.SessionStatus() == GattSessionStatus::Active) return targetLocked();
+            // A retained radio can advertise during reconnection. The address
+            // is only a scan hint. Pairing and live GATT checks still follow.
+            if (requestActive && device && session && !closing) return targetLocked();
         } catch (const VerificationError&) { /* Retry via the normal connect path. */ }
         catch (const hresult_error&) { /* No warm target available. */ }
         return std::nullopt;

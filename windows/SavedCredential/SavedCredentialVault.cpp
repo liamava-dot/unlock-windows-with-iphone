@@ -1,5 +1,6 @@
 // Created by Rui MA on 30 Sep 2026
 
+#include "../TokenUserSid.h"
 #include "SavedCredentialVault.h"
 #include "../ProtectedStorage.h"
 
@@ -45,18 +46,10 @@ void requireSystemContext() {
     if (GetLastError() != ERROR_NO_TOKEN) fail("saved credential thread token check failed");
     HANDLE processToken = nullptr;
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &processToken)) fail("saved credential process token unavailable");
-    DWORD length = 0;
-    GetTokenInformation(processToken, TokenUser, nullptr, 0, &length);
-    std::vector<std::uint8_t> buffer(length);
-    const bool read = length >= sizeof(TOKEN_USER) &&
-        GetTokenInformation(processToken, TokenUser, buffer.data(), length, &length);
+    TokenUserSid user;
+    const auto sid = user.read(processToken);
     CloseHandle(processToken);
-    PSID systemSid = nullptr;
-    const bool parsed = ConvertStringSidToSidW(L"S-1-5-18", &systemSid);
-    const bool isSystem = read && parsed &&
-        EqualSid(reinterpret_cast<TOKEN_USER*>(buffer.data())->User.Sid, systemSid);
-    if (systemSid != nullptr) LocalFree(systemSid);
-    if (!isSystem) fail("saved credential vault requires LocalSystem");
+    if (!sid || !IsWellKnownSid(sid, WinLocalSystemSid)) fail("saved credential vault requires LocalSystem");
 }
 
 struct SecurityDescriptor final {

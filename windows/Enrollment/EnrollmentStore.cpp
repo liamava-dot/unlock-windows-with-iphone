@@ -1,5 +1,7 @@
 // Created by Rui MA on 26 Sep 2026
 
+#include "../TokenUserSid.h"
+#include <memory>
 #include "EnrollmentStore.h"
 #include "../SavedCredential/SavedCredentialIpc.h"
 #include "../ProtectedStorage.h"
@@ -100,41 +102,6 @@ void ensureParentDirectory(const std::wstring& path) {
 
     const std::wstring directory = path.substr(0, separator);
     storage::ensureProtectedDirectory(directory, true);
-}
-
-std::wstring currentProcessUserSid() {
-    HANDLE token = nullptr;
-    requireWin32(
-        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token),
-        "OpenProcessToken"
-    );
-
-    DWORD requiredSize = 0;
-    GetTokenInformation(token, TokenUser, nullptr, 0, &requiredSize);
-    if (requiredSize == 0) {
-        CloseHandle(token);
-        throw std::runtime_error(win32Error("GetTokenInformation(size)"));
-    }
-
-    std::vector<std::uint8_t> buffer(requiredSize);
-    requireWin32(
-        GetTokenInformation(
-            token,
-            TokenUser,
-            buffer.data(),
-            static_cast<DWORD>(buffer.size()),
-            &requiredSize
-        ),
-        "GetTokenInformation"
-    );
-    CloseHandle(token);
-
-    const auto tokenUser = reinterpret_cast<const TOKEN_USER*>(buffer.data());
-    LPWSTR sidText = nullptr;
-    requireWin32(ConvertSidToStringSidW(tokenUser->User.Sid, &sidText), "ConvertSidToStringSidW");
-    std::wstring result(sidText);
-    LocalFree(sidText);
-    return result;
 }
 
 SECURITY_ATTRIBUTES protectedFileAttributes(PSECURITY_DESCRIPTOR& descriptor) {
@@ -247,7 +214,16 @@ EnrollmentStore::EnrollmentStore(std::wstring path) : path_(std::move(path)) {
 }
 
 std::wstring EnrollmentStore::currentUserSid() {
-    return currentProcessUserSid();
+    HANDLE token = nullptr;
+    requireWin32(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token), "OpenProcessToken");
+    std::unique_ptr<void, decltype(&CloseHandle)> held(token, CloseHandle);
+    TokenUserSid user;
+    const auto sid = user.read(token);
+    requireWin32(sid != nullptr, "GetTokenInformation");
+    LPWSTR text = nullptr;
+    requireWin32(ConvertSidToStringSidW(sid, &text), "ConvertSidToStringSidW");
+    std::unique_ptr<wchar_t, decltype(&LocalFree)> result(text, LocalFree);
+    return result.get();
 }
 
 std::optional<BindingRecord> EnrollmentStore::load() const {

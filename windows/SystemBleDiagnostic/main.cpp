@@ -1,12 +1,16 @@
 // Created by Rui MA on 10 Oct 2026
 
+#include <initguid.h>
 #include <Windows.h>
 #undef GetCurrentTime
 #include <wtsapi32.h>
 #include "../Bluetooth/SystemBleSession.h"
 #include "../Bluetooth/PresenceAuthorization.h"
 #include <winrt/Windows.Foundation.Collections.h>
+#include <algorithm>
+#include <charconv>
 #include <atomic>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -82,6 +86,137 @@ struct Logger final {
         }
     }
 };
+
+// Run in the signed-in user's desktop. Nothing is installed or written to disk.
+// Measure the Windows notifications first, then confirm a fresh native phone result.
+struct UnlockTimer final {
+    DWORD session = 0;
+    ULONGLONG locked = 0, wake = 0, unlocked = 0;
+    bool screenOff = false, suspended = false;
+    unsigned retries = 0;
+    std::vector<ULONGLONG> displayTimes, resumeTimes;
+
+    ULONGLONG requestStart() const {
+        using namespace unlock_windows::saved_credential;
+        Packet trace;
+        if (!call(Operation::serviceDiagnostics, {}, trace, 500) || trace.result != Result::success) return 0;
+        const std::string text(trace.payload.value.begin(), trace.payload.value.end());
+        const auto begin = text.rfind(" BEGIN deadlineMs=");
+        if (begin == std::string::npos) return 0;
+        const auto tick = text.rfind("tickMs=", begin);
+        if (tick == std::string::npos) return 0;
+        ULONGLONG start = 0;
+        const auto parsed = std::from_chars(text.data() + tick + 7, text.data() + begin, start);
+        return parsed.ec == std::errc{} && start >= locked && start <= unlocked ? start : 0;
+    }
+
+    void record(HWND window) {
+        using namespace unlock_windows::saved_credential;
+        Packet reply;
+        std::optional<LastUnlockSummary> last;
+        if (session != WTSGetActiveConsoleSessionId() ||
+            !call(Operation::lastUnlockStatus, {}, reply, 500) || reply.result != Result::success ||
+            !decodeLastUnlock(reply.payload.value.data(), reply.payload.value.size(), last) || !last ||
+            last->completedAt <= locked || last->completedAt < wake || last->completedAt > GetTickCount64()) {
+            if (++retries < 5) return;
+            std::cout << "Skipped: no matching successful phone unlock.\n";
+        } else {
+            const auto start = requestStart();
+            if (wake && wake <= unlocked) {
+                auto& samples = suspended ? resumeTimes : displayTimes;
+                const auto elapsed = unlocked - wake;
+                samples.insert(std::upper_bound(samples.begin(), samples.end(), elapsed), elapsed);
+                const auto n = samples.size();
+                const auto median = (samples[(n - 1) / 2] + samples[n / 2]) / 2;
+                std::cout << (suspended ? "Sleep" : "Display") << "  " << elapsed << " ms  |  n=" << n
+                    << "  median=" << median << " ms  p95=" << samples[n - 1 - n / 20] << " ms";
+            } else std::cout << "No wake signal";
+            if (start) std::cout << "  request-to-unlock=" << unlocked - start << " ms";
+            std::cout << "  RSSI=" << last->rssi << " dBm\n";
+        }
+        std::cout << std::flush;
+        KillTimer(window, 1);
+        locked = wake = unlocked = 0;
+        suspended = false;
+    }
+
+    void message(HWND window, UINT msg, WPARAM event, LPARAM data) {
+        const auto now = GetTickCount64();
+        if (msg == WM_WTSSESSION_CHANGE && static_cast<DWORD>(data) == session) {
+            if (event == WTS_SESSION_UNLOCK && locked && !unlocked) {
+                unlocked = now;
+                retries = 0;
+                check_bool(SetTimer(window, 1, 250, nullptr) != 0);
+            } else if (event == WTS_SESSION_LOCK || event == WTS_SESSION_LOGOFF ||
+                       event == WTS_CONSOLE_DISCONNECT || event == WTS_REMOTE_CONNECT) {
+                KillTimer(window, 1);
+                locked = event == WTS_SESSION_LOCK ? now : 0;
+                if (!locked || unlocked) suspended = screenOff = false;
+                wake = unlocked = 0;
+            }
+        } else if (msg == WM_POWERBROADCAST && !unlocked) {
+            if (event == PBT_APMSUSPEND) {
+                suspended = true;
+                wake = 0;
+            } else if (event == PBT_APMRESUMESUSPEND && suspended && locked && !wake) {
+                wake = now;
+            } else if (event == PBT_POWERSETTINGCHANGE && data) {
+                const auto setting = reinterpret_cast<const POWERBROADCAST_SETTING*>(data);
+                if (!IsEqualGUID(setting->PowerSetting, GUID_CONSOLE_DISPLAY_STATE) ||
+                    setting->DataLength != sizeof(DWORD)) return;
+                DWORD state = 0;
+                std::memcpy(&state, setting->Data, sizeof(state));
+                if (state == PowerMonitorOff) {
+                    screenOff = true;
+                    if (locked) wake = 0;
+                } else if (state == PowerMonitorOn) {
+                    if (locked && screenOff && !wake) wake = now;
+                    screenOff = false;
+                }
+            }
+        } else if (msg == WM_TIMER && event == 1 && unlocked) {
+            record(window);
+        }
+    }
+};
+
+LRESULT CALLBACK timingWindow(HWND window, UINT msg, WPARAM event, LPARAM data) noexcept {
+    const auto timer = reinterpret_cast<UnlockTimer*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+    try {
+        if (timer) timer->message(window, msg, event, data);
+    } catch (...) {
+        std::wcerr << L"Timing stopped: " << exceptionText() << L"\n";
+        PostQuitMessage(1);
+    }
+    return DefWindowProcW(window, msg, event, data);
+}
+
+int measureUnlocks() {
+    UnlockTimer timer;
+    check_bool(ProcessIdToSessionId(GetCurrentProcessId(), &timer.session));
+    require(timer.session == WTSGetActiveConsoleSessionId(), L"Run this on the local Windows desktop.");
+    WNDCLASSW type{};
+    type.hInstance = GetModuleHandleW(nullptr);
+    type.lpfnWndProc = timingWindow;
+    type.lpszClassName = L"UnlockWithIPhoneTiming";
+    check_bool(RegisterClassW(&type) != 0);
+    const auto window = CreateWindowExW(0, type.lpszClassName, L"", 0, 0, 0, 0, 0,
+        nullptr, nullptr, type.hInstance, nullptr);
+    check_bool(window != nullptr);
+    SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&timer));
+    check_bool(WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION));
+    const auto display = RegisterPowerSettingNotification(window, &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
+    check_bool(display != nullptr);
+    std::cout << "Phone unlock timing | Leave running while you lock, sleep or turn off the display.\n"
+                 "Wake Windows normally. Times end at session unlock. Close this window to stop.\n" << std::flush;
+    MSG msg{};
+    int result;
+    while ((result = GetMessageW(&msg, nullptr, 0, 0)) > 0) DispatchMessageW(&msg);
+    UnregisterPowerSettingNotification(display);
+    WTSUnRegisterSessionNotification(window);
+    DestroyWindow(window);
+    return result < 0 ? 1 : static_cast<int>(msg.wParam);
+}
 
 void listEndpoints() {
     const auto items = pairedEndpoints().get();
@@ -252,13 +387,14 @@ void WINAPI serviceMain(DWORD, wchar_t**) noexcept {
 
 int wmain(int argc, wchar_t** argv) {
     try {
+        if (argc == 1 || (argc == 2 && std::wstring_view(argv[1]) == L"--timing")) return measureUnlocks();
         if (argc == 2 && std::wstring_view(argv[1]) == L"--list") {
             init_apartment(apartment_type::multi_threaded);
             listEndpoints();
             return 0;
         }
         if (argc < 3 || std::wstring_view(argv[1]) != L"--service") {
-            std::wcerr << L"Usage: unlock_system_ble_diagnostic --list\n"
+            std::wcerr << L"Usage: unlock_system_ble_diagnostic --timing | --list\n"
                 L"  SCM ImagePath: unlock_system_ble_diagnostic --service <paired-BLE-endpoint-ID> [RSSI-threshold] [--scan-mode passive|active]\n"
                 L"  Service name: " << kDiagnosticService << L"\n";
             return 2;

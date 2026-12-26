@@ -30,10 +30,11 @@
   <ItemDefinitionGroup>
     <Link>
       <SubSystem>Console</SubSystem>
-      <AdditionalDependencies>advapi32.lib;wtsapi32.lib;windowsapp.lib;ole32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>advapi32.lib;user32.lib;wtsapi32.lib;windowsapp.lib;ole32.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
+    <ProjectReference Include="UnlockSavedCredentialIpc.vcxproj"><LinkLibraryDependencies>true</LinkLibraryDependencies></ProjectReference>
     <ClCompile Include="..\SystemBleDiagnostic\main.cpp" />
     <ClCompile Include="..\Bluetooth\SystemBleSession.cpp" />
     <ClCompile Include="..\Bluetooth\RssiSampler.cpp" />

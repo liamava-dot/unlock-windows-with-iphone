@@ -1,6 +1,7 @@
 // Created by Rui MA on 02 Oct 2026
 // Console identity, target-user hive, Run/shortcut integration and normal application exit.
 
+#include "../TokenUserSid.h"
 #include "WindowsAdapter.h"
 #include "../DesktopApp/DesktopApp.h"
 #include "SetupPlatform.h"
@@ -20,18 +21,17 @@
 namespace unlock::components {
 namespace {
 using Microsoft::WRL::ComPtr;
-std::wstring tokenSid(HANDLE token) {
-    DWORD n = 0; GetTokenInformation(token, TokenUser, nullptr, 0, &n);
-    if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) checkWin32(FALSE, L"Query token size");
-    std::vector<BYTE> data(n);
-    checkWin32(GetTokenInformation(token, TokenUser, data.data(), n, &n), L"Read token user");
-    LPWSTR text = nullptr;
-    checkWin32(ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(data.data())->User.Sid, &text), L"Format SID");
-    std::wstring result(text); LocalFree(text); return result;
-}
 std::wstring processSid(HANDLE process) {
-    HANDLE raw = nullptr; checkWin32(OpenProcessToken(process, TOKEN_QUERY, &raw), L"Open process token");
-    ScopedHandle token(raw); return tokenSid(token.value);
+    HANDLE raw = nullptr;
+    checkWin32(OpenProcessToken(process, TOKEN_QUERY, &raw), L"Open process token");
+    ScopedHandle token(raw);
+    unlock_windows::TokenUserSid user;
+    const auto sid = user.read(token.value);
+    checkWin32(sid != nullptr, L"Read token user");
+    LPWSTR text = nullptr;
+    checkWin32(ConvertSidToStringSidW(sid, &text), L"Format SID");
+    std::unique_ptr<wchar_t, decltype(&LocalFree)> result(text, LocalFree);
+    return result.get();
 }
 struct TraySearch {
     std::filesystem::path expected;

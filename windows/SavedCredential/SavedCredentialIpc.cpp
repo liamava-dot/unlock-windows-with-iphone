@@ -394,19 +394,15 @@ bool callOnPipe(const wchar_t* const pipeName, const Operation operation,
     HANDLE pipe = INVALID_HANDLE_VALUE;
     for (;;) {
         if (!ioAllowed(context)) return failed(CallStage::waitForPipe, GetLastError());
-        const ULONGLONG now = GetTickCount64();
-        if (now >= context.deadline) return failed(CallStage::waitForPipe, ERROR_TIMEOUT);
-        const DWORD remaining = static_cast<DWORD>(context.deadline - now);
-        if (!WaitNamedPipeW(pipeName, remaining)) {
-            return failed(CallStage::waitForPipe, GetLastError());
-        }
         pipe = CreateFileW(pipeName, 0x0012019B, 0, nullptr, OPEN_EXISTING,
             FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
         if (pipe != INVALID_HANDLE_VALUE) break;
         const DWORD error = GetLastError();
-        if (error != ERROR_PIPE_BUSY || GetTickCount64() >= context.deadline) {
-            return failed(CallStage::openPipe, error);
-        }
+        if (error != ERROR_PIPE_BUSY) return failed(CallStage::openPipe, error);
+        const auto now = GetTickCount64();
+        if (now >= context.deadline) return failed(CallStage::waitForPipe, ERROR_TIMEOUT);
+        if (!WaitNamedPipeW(pipeName, static_cast<DWORD>(context.deadline - now)))
+            return failed(CallStage::waitForPipe, GetLastError());
     }
     if (!isExpectedServer(pipe, diagnostics)) {
         const DWORD error = GetLastError();

@@ -1071,7 +1071,7 @@ void testWarmRequestSampling() {
     using winrt::Windows::Devices::Bluetooth::BluetoothAddressType;
     // Each case begins a new request, not a previously approved result.
     // Current connect/communication and final checks remain mandatory.
-    for (unsigned scenario = 0; scenario < 5; ++scenario) {
+    for (unsigned scenario = 0; scenario < 7; ++scenario) {
         PresenceSessionFixture session;
         PresenceSamplerFixture sampler{session};
         sampler.recordSamples = false;
@@ -1084,6 +1084,8 @@ void testWarmRequestSampling() {
             const int signal = scenario == 3 ? kDefaultThreshold - 1 : kDefaultThreshold;
             sampler.samples->record(warmTarget.address, BluetoothAddressType::Random, sampleAt, signal, session.now);
             if (scenario == 1) ++session.current.address;
+            if (scenario == 5) session.current.addressType = BluetoothAddressType::Public;
+            if (scenario == 6) throw VerificationError(Failure::connectionLost, "reconnect failed");
             if (scenario == 4) throw VerificationError(Failure::bondRejected, "fixture current pairing rejected");
         };
         session.onVerify = [&] { ++verifications; };
@@ -1095,7 +1097,10 @@ void testWarmRequestSampling() {
                 }, warmTarget);
         } catch (const VerificationError& error) { failure = error.reason; }
         require(connects == 1, "every warm request must perform current connection verification");
-        if (scenario == 4) {
+        if (scenario == 6) {
+            require(failure == Failure::connectionLost && !verifications && !waits,
+                "a retained radio hint cannot override a failed reconnect");
+        } else if (scenario == 4) {
             require(failure == Failure::bondRejected && verifications == 0, "a warm sample cannot bypass a rejected current bond");
         } else if (scenario == 3) {
             require(failure == Failure::rssiTooLow && verifications == 1 && waits == 0, "a fresh weak warm sample rejects");
