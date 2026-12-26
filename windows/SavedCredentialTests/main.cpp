@@ -223,10 +223,9 @@ void testAuthenticationOperationPackets() {
         Packet outbound;
         outbound.operation = static_cast<Operation>(operation);
         outbound.payload.value = {17, 91};
-        const auto context = testContext();
-        require(writePacket(pipe.client.get(), outbound, context), "test operation packet must write");
+        require(writePacket(pipe.client.get(), outbound, testContext()), "test operation packet must write");
         Packet inbound;
-        const bool accepted = readPacket(pipe.server.get(), inbound, context);
+        const bool accepted = readPacket(pipe.server.get(), inbound, testContext());
         const DWORD error = GetLastError();
         const bool known = operation == 9 || operation == 12 || operation == 15 || operation == 16 || (operation >= 18 && operation <= 31);
         require(isKnownOperation(operation) == known, "operation whitelist rejected new operation or accepted unknown operation");
@@ -487,14 +486,20 @@ void testPipeDeadlinesAndRecovery() {
     require(!awaitReplyAcknowledgment(pipe.server.get(), outbound.operation, testContext(100)) && GetLastError() == ERROR_TIMEOUT,
         "a client that sends no acknowledgment must time out");
     pipe.reconnect();
-    const auto context = testContext();
-    require(writePacket(pipe.client.get(), outbound, context) && readPacket(pipe.server.get(), inbound, context) &&
+    const auto client = testContext();
+    const auto server = testContext();
+    OVERLAPPED first{}, next{}, peer{};
+    require(client.beginIo(first) && server.beginIo(peer) && first.hEvent != peer.hEvent &&
+        SetEvent(first.hEvent) && client.beginIo(next) && first.hEvent == next.hEvent &&
+        WaitForSingleObject(next.hEvent, 0) == WAIT_TIMEOUT,
+        "completion events must be isolated per endpoint and reset before reuse");
+    require(writePacket(pipe.client.get(), outbound, client) && readPacket(pipe.server.get(), inbound, server) &&
         inbound.operation == outbound.operation && inbound.payload.value == outbound.payload.value,
         "a normal request must work on the same server after abnormal clients");
-    require(writePacket(pipe.server.get(), inbound, context) && readPacket(pipe.client.get(), outbound, context) &&
-        writeReplyAcknowledgment(pipe.client.get(), outbound.operation, context) &&
-        awaitReplyAcknowledgment(pipe.server.get(), outbound.operation, context),
-        "response and acknowledgment must complete with the same deadline");
+    require(writePacket(pipe.server.get(), inbound, server) && readPacket(pipe.client.get(), outbound, client) &&
+        writeReplyAcknowledgment(pipe.client.get(), outbound.operation, client) &&
+        awaitReplyAcknowledgment(pipe.server.get(), outbound.operation, server),
+        "each endpoint must reuse its own completion event through the acknowledgment");
     const PipeIoContext expired{GetTickCount64()};
     require(!readPacket(pipe.server.get(), inbound, expired) && GetLastError() == ERROR_TIMEOUT,
         "an already-expired phase must not start another I/O");
@@ -539,7 +544,11 @@ void testPipeStopCancellation() {
     packet.payload.value.resize(kMaxPacket, 42);
     cancels([&] { return writePacket(pipe.server.get(), packet, testContext(kPipeTransferLifetimeMs, stop.get())); });
     pipe.reconnect();
-    cancels([&] { return awaitReplyAcknowledgment(pipe.server.get(), packet.operation, testContext(kPipeTransferLifetimeMs, stop.get())); });
+    packet.payload.value = {1, 2, 3};
+    require(ResetEvent(stop.get()), "stop event must reset before the response");
+    const auto server = testContext(kPipeTransferLifetimeMs, stop.get());
+    require(writePacket(pipe.server.get(), packet, server), "response must write before the missing ACK");
+    cancels([&] { return awaitReplyAcknowledgment(pipe.server.get(), packet.operation, server); });
 }
 
 void testAutoSubmitOffer() {

@@ -115,6 +115,7 @@ struct ApprovalWatch final {
     std::optional<unlock_windows::saved_credential::AuthenticationStatus> authenticationStatus;
     std::optional<unlock_windows::saved_credential::AuthenticationStatus> automaticStarted;
     ULONGLONG automaticStartedAt = 0;
+    bool messagePending = false;
     std::thread worker;
 
     ~ApprovalWatch() {
@@ -153,8 +154,13 @@ struct ApprovalWatch final {
                     queryWake = openCredentialWake(session);
                     nextWakeOpenAt = now + 1000;
                 }
+                bool post = false;
                 {
                     std::lock_guard lock(mutex);
+                    // An outstanding message reads the newest snapshot. Starts
+                    // and one-time offers stay latched until the UI takes them.
+                    post = round.needsUiUpdate() && !messagePending;
+                    if (post) messagePending = true;
                     failure = FAILED(status)
                         ? L"Unlock with iPhone is temporarily unavailable. Use your PIN or password." : L"";
                     sampledAt = sampleStarted;
@@ -165,7 +171,7 @@ struct ApprovalWatch final {
                     }
                     authenticationStatus = std::move(round.status);
                 }
-                if (!PostMessageW(window, kApprovalMessage, generation, 0)) {
+                if (post && !PostMessageW(window, kApprovalMessage, generation, 0)) {
                     logAutoSubmitError(L"phone status PostMessage", HRESULT_FROM_WIN32(GetLastError()));
                     return;
                 }
@@ -1302,6 +1308,7 @@ private:
         ULONGLONG automaticStartedAt = 0;
         {
             std::lock_guard lock(watch_->mutex);
+            watch_->messagePending = false;
             offer = std::exchange(watch_->offer, std::nullopt);
             failure = watch_->failure;
             sampledAt = watch_->sampledAt;

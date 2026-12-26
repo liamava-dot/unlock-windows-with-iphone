@@ -6,6 +6,7 @@
 #include "ChangeNotification.h"
 #include <winrt/Windows.Devices.Bluetooth.Advertisement.h>
 #include <winrt/Windows.Foundation.h>
+#include <atomic>
 #include <chrono>
 #include <mutex>
 
@@ -21,7 +22,8 @@ struct RssiSampler::State final {
     BluetoothLEAdvertisementWatcher::Received_revoker received;
     BluetoothLEAdvertisementWatcher::Stopped_revoker stopped;
     std::function<void(const std::string&)> reporter;
-    std::uint64_t watcherStartedAt = 0, requestStartedAt = 0, lastRequestStartedAt = 0;
+    std::atomic<std::uint64_t> requestStartedAt;
+    std::uint64_t watcherStartedAt = 0, lastRequestStartedAt = 0;
     std::uint64_t firstWatcherCallbackAt = 0, firstWatcherTargetMatchAt = 0, watcherCallbacks = 0, watcherTargetMatches = 0;
     std::uint64_t firstCallbackAt = 0, firstTargetMatchAt = 0, firstAcceptedAt = 0;
     std::uint64_t callbacks = 0, accepted = 0, addressMismatch = 0, addressTypeMismatch = 0;
@@ -57,11 +59,15 @@ void RssiSampler::startWatcher(ConnectionTarget target, std::uint64_t started) {
         state_->received = state_->watcher.Received(auto_revoke, [weak](const auto&, const BluetoothLEAdvertisementReceivedEventArgs& args) {
             if (const auto self = weak.lock()) {
                 try {
+                    // The locked background watcher only needs radio counters.
+                    // Check the request again under the evidence lock after WinRT calls.
+                    const auto request = self->requestStartedAt.load();
                     const auto now = GetTickCount64();
-                    const auto age = std::chrono::duration_cast<std::chrono::milliseconds>(winrt::clock::now() - args.Timestamp()).count();
+                    const auto age = request ? std::chrono::duration_cast<std::chrono::milliseconds>(
+                        winrt::clock::now() - args.Timestamp()).count() : 0;
                     const auto address = args.BluetoothAddress();
                     const auto type = args.BluetoothAddressType();
-                    const auto rssi = args.RawSignalStrengthInDBm();
+                    const auto rssi = request ? args.RawSignalStrengthInDBm() : 0;
                     std::lock_guard lock(self->mutex);
                     ++self->watcherCallbacks;
                     if (!self->firstWatcherCallbackAt) self->firstWatcherCallbackAt = now;
@@ -71,7 +77,7 @@ void RssiSampler::startWatcher(ConnectionTarget target, std::uint64_t started) {
                         ++self->watcherTargetMatches;
                         if (!self->firstWatcherTargetMatchAt) self->firstWatcherTargetMatchAt = now;
                     }
-                    if (!self->requestStartedAt || now < self->requestStartedAt) return;
+                    if (!request || request != self->requestStartedAt.load() || now < request) return;
                     ++self->callbacks;
                     if (!self->firstCallbackAt) self->firstCallbackAt = now;
                     if (age < 0 || static_cast<std::uint64_t>(age) > now) {

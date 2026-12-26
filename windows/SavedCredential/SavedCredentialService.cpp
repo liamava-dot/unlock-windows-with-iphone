@@ -385,12 +385,13 @@ public:
     }
 
     Packet process(const HANDLE pipe, Packet& request) {
-        std::lock_guard lock(mutex_);
         Packet response;
         response.operation = request.operation;
         response.result = Result::rejected;
         try {
+            // Pin and verify the caller before taking the BLE worker's lock.
             auto client = inspectClient(pipe);
+            std::lock_guard lock(mutex_);
             if (requiresLogonUi(request.operation) && !client.logonUi) {
                 if (request.operation == Operation::reportUnlockResult) appendDiagnostic("unlock result rejected: caller is not LogonUI");
                 return response;
@@ -964,23 +965,33 @@ private:
                     const auto generation = gConnectionGeneration.load();
                     try {
                         {
-                            std::lock_guard lock(mutex_);
+                            std::unique_lock lock(mutex_);
+                            // Foreground verification can arrive between the two snapshots.
+                            if (task_ || stopping_ || gStopping) continue;
                             if (!removing_ && !gSuspended) {
                                 const auto binding = bindingSummary();
                                 const auto stored = vault_.storedIdentity();
                                 if (binding.state == unlock_windows::system_ble::BindingState::bound && stored) {
+                                    const auto consoleGeneration = gConsoleGeneration.load();
                                     console = currentConsole();
                                     gObservedConsoleSession = console->session;
                                     refreshUnlockHistory(*console, binding, stored);
                                     std::wstring targetSid;
                                     winrt::check_hresult(unlock::components::readSetupTargetSid(targetSid));
                                     if (console->sid == targetSid && binding.record.accountSid == targetSid && stored->sid == targetSid) {
-                                        if (sameIdentity(*stored, consoleIdentity(*console))) {
-                                            desired = binding.record;
-                                            // A service restart can miss the original WTS lock event.
-                                            // Observing the current lock never creates a wake ticket.
-                                            if (console->locked) gAutomaticUnlock.observe(AutomaticUnlockEvent::lock);
-                                        } else fail("BLE connection target online identity differs from saved identity");
+                                        // Windows account enumeration can block. It only needs local
+                                        // copies; let LogonUI queue work while maintenance is in flight.
+                                        lock.unlock();
+                                        if (!sameIdentity(*stored, consoleIdentity(*console)))
+                                            fail("BLE connection target online identity differs from saved identity");
+                                        lock.lock();
+                                        if (task_ || stopping_ || gStopping || removing_ || gSuspended ||
+                                            generation != gConnectionGeneration.load() ||
+                                            consoleGeneration != gConsoleGeneration.load()) continue;
+                                        desired = binding.record;
+                                        // Recover a missed WTS lock without creating a new wake ticket.
+                                        if (console->locked && gAutomaticUnlock.observe(AutomaticUnlockEvent::lock) &&
+                                            automaticUnlockEnabled()) credentialWake_.signal(console->session);
                                     }
                                 }
                             }

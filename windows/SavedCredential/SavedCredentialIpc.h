@@ -255,9 +255,19 @@ struct CallDiagnostics final {
 [[nodiscard]] bool decodeCredentialSummary(const std::uint8_t* data, std::size_t size, CredentialSummary& output);
 [[nodiscard]] bool encodeAutoSubmitOffer(const AutoSubmitOffer& offer, SensitiveBytes& output);
 [[nodiscard]] bool decodeAutoSubmitOffer(const std::uint8_t* data, std::size_t size, AutoSubmitOffer& output);
+// One endpoint, one sequential exchange. Each operation is completed or
+// cancelled and drained before the next one can reuse the local event.
 struct PipeIoContext final {
-    std::uint64_t deadline;
-    HANDLE stopEvent = nullptr;
+    PipeIoContext(std::uint64_t until, HANDLE stop = nullptr) noexcept : deadline(until), stopEvent(stop) {}
+    PipeIoContext(const PipeIoContext&) = delete;
+    PipeIoContext& operator=(const PipeIoContext&) = delete;
+    ~PipeIoContext();
+    [[nodiscard]] bool beginIo(OVERLAPPED& pending) const;
+
+    const std::uint64_t deadline;
+    const HANDLE stopEvent;
+private:
+    mutable HANDLE completion_ = nullptr;
 };
 [[nodiscard]] bool connectPipe(HANDLE pipe, HANDLE stopEvent);
 [[nodiscard]] bool writePacket(HANDLE pipe, const Packet& packet, const PipeIoContext& context);

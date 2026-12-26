@@ -21,7 +21,9 @@ enum class AutomaticUnlockEvent {
 // after display-off or resume. Closing the lid also revokes in-flight tickets.
 class AutomaticUnlockState {
 public:
-    void observe(AutomaticUnlockEvent event) {
+    // Report only the transition to a ready wake. This is a notification
+    // hint; consume() still enforces opt-in and the current console lock.
+    bool observe(AutomaticUnlockEvent event) {
         auto current = state_.load();
         unsigned next;
         do {
@@ -62,6 +64,7 @@ public:
                 break;
             }
         } while (!state_.compare_exchange_weak(current, next));
+        return !wakeReady(current) && wakeReady(next);
     }
 
     bool eligible(bool enabled, bool consoleLocked) const {
@@ -90,9 +93,12 @@ public:
 private:
     static constexpr unsigned locked = 1u, suspended = 2u, displayOff = 4u,
         sleepPending = 8u, wakePending = 16u, lidClosed = 32u, lidEpochStep = 64u;
-    static bool eligibleState(unsigned state, bool enabled, bool consoleLocked) {
-        return enabled && consoleLocked && (state & locked) &&
+    static bool wakeReady(unsigned state) {
+        return (state & locked) &&
             !(state & (suspended | lidClosed)) && (state & wakePending);
+    }
+    static bool eligibleState(unsigned state, bool enabled, bool consoleLocked) {
+        return enabled && consoleLocked && wakeReady(state);
     }
     static_assert(std::atomic<unsigned>::is_always_lock_free);
     std::atomic<unsigned> state_{0};

@@ -373,7 +373,7 @@ void testApprovalRounds() {
         return round;
     };
     const auto start = run(true, Kind::automaticStarted, Stage::verifying);
-    require(start.automaticStarted && start.status && !start.offer && start.pollInterval() == 100, "only an acknowledged wake enters waiting");
+    require(start.needsUiUpdate() && start.automaticStarted && start.status && !start.offer && start.pollInterval() == 100, "only an acknowledged wake enters waiting");
     for (const bool enabled : {false, true}) {
         for (const auto stage : {Stage::idle, Stage::verifying, Stage::approved, Stage::failed, Stage::consumed, Stage::completed}) {
             const auto sample = run(enabled, Kind::status, stage);
@@ -381,9 +381,11 @@ void testApprovalRounds() {
                 "a status cannot start an attempt or become a one-time offer");
             const bool active = stage == Stage::verifying || stage == Stage::approved;
             require(sample.pollInterval() == (active ? 100u : 500u), "approval fallback cadence changed");
+            const bool actionable = stage == Stage::idle || stage == Stage::failed || stage == Stage::consumed;
+            require(sample.needsUiUpdate() == actionable, "only actionable status changes need a UI message");
         }
         const auto offer = run(enabled, Kind::offer, Stage::approved);
-        require(offer.offer && offer.offer->expiresAt == 101 && !offer.automaticStarted && offer.pollInterval() == 100,
+        require(offer.needsUiUpdate() && offer.offer && offer.offer->expiresAt == 101 && !offer.automaticStarted && offer.pollInterval() == 100,
             "fast manual and automatic approvals need no trailing status query");
     }
     run(false, Kind::automaticStarted, Stage::verifying, false);
@@ -401,7 +403,7 @@ void testApprovalRounds() {
         return S_OK;
     }, round)) && !round.offer, "rejection cannot authorize a submission");
     require(FAILED(pollApproval(true, [](Operation, Packet&) -> HRESULT { return E_ACCESSDENIED; }, round)) &&
-        !round.offer && round.pollInterval() == 500, "transport failure cannot authorize a submission");
+        !round.offer && round.needsUiUpdate() && round.pollInterval() == 500, "transport failure cannot authorize a submission");
 }
 
 void testAutomaticUnlockEvents() {
@@ -461,6 +463,20 @@ void testAutomaticUnlockEvents() {
         "opening the lid and waking from sleep must qualify");
     check({Event::lidClosed, Event::lock, Event::suspend, Event::userResume, Event::lidOpened}, true,
         "late lid-open notification must allow the pending wake");
+    AutomaticUnlockState lateLock;
+    require(!lateLock.observe(Event::suspend) && !lateLock.observe(Event::userResume),
+        "wake must wait for a confirmed lock");
+    require(lateLock.observe(Event::lock) && !lateLock.observe(Event::lock),
+        "maintenance discovering a late lock should wake the provider exactly once");
+    require(!lateLock.consume(true, false, true) && !lateLock.consume(true, true, false) &&
+        lateLock.consume(true, true, true) && !lateLock.observe(Event::lock),
+        "the hint must neither consume a ticket nor bypass policy or console checks");
+    AutomaticUnlockState closed;
+    closed.observe(Event::lidClosed);
+    closed.observe(Event::suspend);
+    closed.observe(Event::userResume);
+    require(!closed.observe(Event::lock) && closed.observe(Event::lidOpened) && !closed.observe(Event::lock),
+        "a recovered lock cannot signal through a closed lid");
     AutomaticUnlockState inFlight;
     inFlight.observe(Event::lock);
     inFlight.observe(Event::displayOff);

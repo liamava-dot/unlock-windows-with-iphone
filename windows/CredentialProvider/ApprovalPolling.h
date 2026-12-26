@@ -9,6 +9,14 @@ struct ApprovalRound final {
     std::optional<saved_credential::AutoSubmitOffer> offer;
     bool automaticStarted = false;
 
+    // Normal progress polls do not change the waiting UI. Starts, offers,
+    // failures (including a missing reply) and lost requests must reach it.
+    bool needsUiUpdate() const noexcept {
+        using saved_credential::AuthenticationStage;
+        return automaticStarted || offer || !status || status->stage == AuthenticationStage::idle ||
+            status->stage == AuthenticationStage::failed || status->stage == AuthenticationStage::consumed;
+    }
+
     DWORD pollInterval() const noexcept {
         using saved_credential::AuthenticationStage;
         const auto stage = status ? status->stage : AuthenticationStage::idle;

@@ -109,19 +109,13 @@ bool transferExact(const HANDLE pipe, void* buffer, const DWORD size,
     auto* cursor = static_cast<std::uint8_t*>(buffer);
     DWORD total = 0;
     while (total < size) {
-        if (!ioAllowed(context)) return false;
-        const HANDLE event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        if (event == nullptr) return false;
         OVERLAPPED pending{};
-        pending.hEvent = event;
+        if (!context.beginIo(pending)) return false;
         DWORD transferred = 0;
         const BOOL started = write
             ? WriteFile(pipe, cursor + total, size - total, &transferred, &pending)
             : ReadFile(pipe, cursor + total, size - total, &transferred, &pending);
-        const bool completed = finishPipeIo(pipe, pending, started, context, transferred);
-        const DWORD error = completed ? NO_ERROR : GetLastError();
-        CloseHandle(event);
-        if (!completed) { SetLastError(error); return false; }
+        if (!finishPipeIo(pipe, pending, started, context, transferred)) return false;
         if (transferred == 0) {
             SetLastError(ERROR_BROKEN_PIPE);
             return false;
@@ -299,21 +293,33 @@ bool decodeStatus(const std::uint8_t* data, const std::size_t size, StatusPayloa
     return decodeCredentialSummary(data + kNonceSize, size - kNonceSize, output);
 }
 
+PipeIoContext::~PipeIoContext() {
+    if (!completion_) return;
+    const DWORD error = GetLastError();
+    CloseHandle(completion_);
+    SetLastError(error);
+}
+
+bool PipeIoContext::beginIo(OVERLAPPED& pending) const {
+    if (!ioAllowed(*this)) return false;
+    if (!completion_) {
+        completion_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!completion_) return false;
+    } else if (!ResetEvent(completion_)) return false;
+    pending.hEvent = completion_;
+    return true;
+}
+
 bool connectPipe(const HANDLE pipe, const HANDLE stopEvent) {
     const PipeIoContext context{(std::numeric_limits<std::uint64_t>::max)(), stopEvent};
-    if (!ioAllowed(context)) return false;
-    const HANDLE event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!event) return false;
     OVERLAPPED pending{};
-    pending.hEvent = event;
+    if (!context.beginIo(pending)) return false;
     const BOOL started = ConnectNamedPipe(pipe, &pending);
     const bool alreadyConnected = !started && GetLastError() == ERROR_PIPE_CONNECTED;
     DWORD ignored = 0;
     const bool completed = alreadyConnected ? ioAllowed(context)
         : finishPipeIo(pipe, pending, started, context, ignored);
-    const DWORD error = completed ? NO_ERROR : GetLastError();
-    CloseHandle(event);
-    SetLastError(error);
+    if (completed) SetLastError(NO_ERROR);
     return completed;
 }
 
