@@ -126,7 +126,6 @@ struct ApprovalWatch final {
     void run() noexcept {
         using namespace unlock_windows::saved_credential;
         HRESULT previousError = S_OK;
-        auto previous = AuthenticationStage::idle;
         ULONGLONG nextWakeOpenAt = 0;
         try {
             while (WaitForSingleObject(stop, 0) == WAIT_TIMEOUT) {
@@ -141,20 +140,15 @@ struct ApprovalWatch final {
                     return S_OK;
                 };
                 const auto status = unlock_windows::credential_provider::pollApproval(
-                    previous, automaticUnlockEnabled(), query, round);
+                    automaticUnlockEnabled(), query, round);
                 if (FAILED(status) && status != previousError) {
                     logAutoSubmitError(L"approval query", status);
                     if (diagnostics.stage != CallStage::none) OutputDebugStringW(callStageName(diagnostics.stage));
                 }
                 previousError = status;
-                const auto stage = round.stage();
-                const auto pollInterval = unlock_windows::credential_provider::approvalNextPollInterval(
-                    stage, previous == AuthenticationStage::approved, SUCCEEDED(status) && round.emptyOffer);
-                previous = stage;
-                // Either a verified status query or an acknowledged automatic
-                // start prepares the optional event before its reply.
+                const auto pollInterval = round.pollInterval();
                 const auto now = GetTickCount64();
-                if (!queryWake && round.status && now >= nextWakeOpenAt) {
+                if (!queryWake && SUCCEEDED(status) && now >= nextWakeOpenAt) {
                     queryWake = openCredentialWake(session);
                     nextWakeOpenAt = now + 1000;
                 }
@@ -856,34 +850,16 @@ public:
 
         unlock_windows::credential_provider::PasswordBuffer savedPassword;
         try {
-            unlock_windows::saved_credential::Identity identity{
-                userSid_, qualifiedUserName_, providerId_
-            };
-            std::array<std::uint8_t, unlock_windows::saved_credential::kNonceSize> savedNonce{};
-            unlock_windows::saved_credential::SensitiveBytes captureRequest;
-            unlock_windows::saved_credential::Packet captureReply;
-            if (!unlock_windows::saved_credential::encodeIdentity(identity, captureRequest) ||
-                !unlock_windows::saved_credential::call(
-                    unlock_windows::saved_credential::Operation::captureIdentity,
-                    std::move(captureRequest), captureReply
-                ) || captureReply.result != unlock_windows::saved_credential::Result::success ||
-                captureReply.payload.value.size() != savedNonce.size()) {
-                return showFailure(L"This Windows account couldn't be verified. Use your PIN or password, then try again.");
-            }
-            std::copy_n(captureReply.payload.value.begin(), savedNonce.size(), savedNonce.begin());
-            if (automaticApproval && *automaticApproval != savedNonce) {
-                return showFailure(L"The iPhone presence check is no longer valid. Click Unlock again.");
-            }
-            unlock_windows::saved_credential::SensitiveBytes request;
-            unlock_windows::saved_credential::Packet reply;
-            if (!unlock_windows::saved_credential::encodeIdentity(identity, request)) {
+            using namespace unlock_windows::saved_credential;
+            SensitiveBytes request;
+            Packet reply;
+            if (!encodeIdentity({userSid_, qualifiedUserName_, providerId_}, request)) {
                 return showFailure(L"This Windows account couldn't be verified. Use your PIN or password.");
             }
-            request.value.insert(request.value.end(), savedNonce.begin(), savedNonce.end());
-            if (!unlock_windows::saved_credential::call(
-                    unlock_windows::saved_credential::Operation::claimCredential,
-                    std::move(request), reply
-                ) || reply.result != unlock_windows::saved_credential::Result::success ||
+            // The service recaptures the current snapshot and compares this
+            // single-use offer nonce inside the authenticated claim.
+            request.value.insert(request.value.end(), automaticApproval->begin(), automaticApproval->end());
+            if (!call(Operation::claimCredential, std::move(request), reply) || reply.result != Result::success ||
                 reply.payload.value.empty() || reply.payload.value.size() > 2048 ||
                 reply.payload.value.size() % sizeof(wchar_t) != 0) {
                 return showFailure(L"The iPhone presence check could not be used. Click Unlock again.");
@@ -1143,6 +1119,41 @@ public:
         return S_OK;
     }
 
+    static HRESULT findUserIdentity(ICredentialProviderUserArray* users, DWORD count,
+        const std::wstring& targetSid, bool provisioning, unlock_windows::saved_credential::Identity& identity) {
+        for (DWORD index = 0; index < count; ++index) {
+            ICredentialProviderUser* rawUser = nullptr;
+            auto result = users->GetAt(index, &rawUser);
+            if (FAILED(result) || !rawUser) return FAILED(result) ? result : E_UNEXPECTED;
+            struct User final { ICredentialProviderUser* value; ~User() { value->Release(); } } user{rawUser};
+            LPWSTR rawSid = nullptr;
+            result = user.value->GetSid(&rawSid);
+            struct Sid final { LPWSTR value; ~Sid() { CoTaskMemFree(value); } } sid{rawSid};
+            if (FAILED(result) || !rawSid) {
+                if (provisioning) return FAILED(result) ? result : E_UNEXPECTED;
+                continue;
+            }
+            const auto normalized = normalizedSid(rawSid);
+            if (normalized != targetSid) continue;
+            std::wstring primarySid;
+            identity.sid = normalized;
+            result = propertyString(user.value, PKEY_Identity_PrimarySid, primarySid);
+            if (SUCCEEDED(result)) result = propertyString(user.value, PKEY_Identity_QualifiedUserName, identity.qualifiedUserName);
+            if (SUCCEEDED(result)) result = user.value->GetProviderID(&identity.providerId);
+            if (FAILED(result)) return result;
+            if (normalizedSid(primarySid) != identity.sid) return E_UNEXPECTED;
+            if (!provisioning) {
+                LPWSTR confirmed = nullptr;
+                result = user.value->GetSid(&confirmed);
+                Sid current{confirmed};
+                if (FAILED(result)) return result;
+                if (!confirmed || normalizedSid(confirmed) != targetSid) return E_UNEXPECTED;
+            }
+            return S_OK;
+        }
+        return S_FALSE;
+    }
+
     HRESULT captureProvisioningUsers(ICredentialProviderUserArray* users, DWORD count) {
         provisioningWatch_.reset();
         std::wstring targetSid;
@@ -1151,41 +1162,23 @@ public:
         DWORD processSession = 0xffffffff;
         if (!ProcessIdToSessionId(GetCurrentProcessId(), &processSession)) return HRESULT_FROM_WIN32(GetLastError());
         if (processSession != WTSGetActiveConsoleSessionId()) return S_OK;
-        for (DWORD index = 0; index < count; ++index) {
-            ICredentialProviderUser* rawUser = nullptr;
-            result = users->GetAt(index, &rawUser);
-            if (FAILED(result) || !rawUser) return FAILED(result) ? result : E_UNEXPECTED;
-            struct User final { ICredentialProviderUser* value; ~User() { value->Release(); } } user{rawUser};
-            LPWSTR rawSid = nullptr;
-            result = user.value->GetSid(&rawSid);
-            struct Sid final { LPWSTR value; ~Sid() { CoTaskMemFree(value); } } sid{rawSid};
-            if (FAILED(result) || !rawSid) return FAILED(result) ? result : E_UNEXPECTED;
-            const auto normalized = normalizedSid(rawSid);
-            if (normalized != targetSid) continue;
-            std::wstring primarySid;
-            unlock_windows::saved_credential::Identity identity;
-            identity.sid = normalized;
-            result = propertyString(user.value, PKEY_Identity_PrimarySid, primarySid);
-            if (SUCCEEDED(result)) result = propertyString(user.value, PKEY_Identity_QualifiedUserName, identity.qualifiedUserName);
-            if (SUCCEEDED(result)) result = user.value->GetProviderID(&identity.providerId);
-            if (FAILED(result)) return result;
-            if (normalizedSid(primarySid) != identity.sid) return E_UNEXPECTED;
-            using namespace unlock_windows::saved_credential;
-            SensitiveBytes request;
-            Packet reply;
-            if (!encodeIdentity(identity, request)) return E_UNEXPECTED;
-            if (call(Operation::captureProvisioningIdentity, std::move(request), reply, 250))
-                return reply.result == Result::success ? S_OK : E_ACCESSDENIED;
-            auto watch = std::make_unique<ProvisioningWatch>();
-            watch->identity = std::move(identity);
-            watch->session = processSession;
-            watch->stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-            if (!watch->stop) return HRESULT_FROM_WIN32(GetLastError());
-            auto* running = watch.get();
-            watch->worker = std::thread([running] { running->run(); });
-            provisioningWatch_ = std::move(watch);
-            return S_OK;
-        }
+        unlock_windows::saved_credential::Identity identity;
+        result = findUserIdentity(users, count, targetSid, true, identity);
+        if (result != S_OK) return result;
+        using namespace unlock_windows::saved_credential;
+        SensitiveBytes request;
+        Packet reply;
+        if (!encodeIdentity(identity, request)) return E_UNEXPECTED;
+        if (call(Operation::captureProvisioningIdentity, std::move(request), reply, 250))
+            return reply.result == Result::success ? S_OK : E_ACCESSDENIED;
+        auto watch = std::make_unique<ProvisioningWatch>();
+        watch->identity = std::move(identity);
+        watch->session = processSession;
+        watch->stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!watch->stop) return HRESULT_FROM_WIN32(GetLastError());
+        auto* running = watch.get();
+        watch->worker = std::thread([running] { running->run(); });
+        provisioningWatch_ = std::move(watch);
         return S_OK;
     }
 
@@ -1232,120 +1225,34 @@ public:
             stopWatching();
             return S_OK;
         }
-        ICredentialProviderUser* user = nullptr;
-        for (DWORD index = 0; index < userCount; ++index) {
-            ICredentialProviderUser* candidate = nullptr;
-            result = users->GetAt(index, &candidate);
-            if (FAILED(result) || candidate == nullptr) {
-                return FAILED(result) ? result : E_UNEXPECTED;
-            }
-            LPWSTR candidateSid = nullptr;
-            result = candidate->GetSid(&candidateSid);
-            bool matches = false;
-            try {
-                matches = SUCCEEDED(result) && candidateSid != nullptr &&
-                    normalizedSid(candidateSid) == consoleSid;
-            } catch (const std::bad_alloc&) {
-                CoTaskMemFree(candidateSid);
-                candidate->Release();
-                return E_OUTOFMEMORY;
-            }
-            CoTaskMemFree(candidateSid);
-            if (matches) {
-                user = candidate;
-                break;
-            }
-            candidate->Release();
-        }
-        if (user == nullptr) {
-            stopWatching();
-            return S_OK;
-        }
-        LPWSTR rawSid = nullptr;
-        result = user->GetSid(&rawSid);
-        if (FAILED(result) || rawSid == nullptr || rawSid[0] == L'\0') {
-            CoTaskMemFree(rawSid);
-            user->Release();
-            return FAILED(result) ? result : E_UNEXPECTED;
-        }
-        std::wstring sidValue;
-        std::wstring primarySid;
-        std::wstring qualifiedName;
-        GUID providerId{};
+        using namespace unlock_windows::saved_credential;
+        Identity identity;
         try {
-            sidValue = normalizedSid(rawSid);
-        } catch (const std::bad_alloc&) {
-            CoTaskMemFree(rawSid);
-            user->Release();
-            return E_OUTOFMEMORY;
-        }
-        CoTaskMemFree(rawSid);
-        result = propertyString(user, PKEY_Identity_PrimarySid, primarySid);
-        if (SUCCEEDED(result)) result = propertyString(user, PKEY_Identity_QualifiedUserName, qualifiedName);
-        if (SUCCEEDED(result)) result = user->GetProviderID(&providerId);
-        user->Release();
-        if (FAILED(result)) {
-            return result;
-        }
-        try {
-            primarySid = normalizedSid(primarySid);
-        } catch (const std::bad_alloc&) {
-            return E_OUTOFMEMORY;
-        }
-        if (sidValue != primarySid) {
-            return E_UNEXPECTED;
-        }
-        {
-            using namespace unlock_windows::saved_credential;
+            result = findUserIdentity(users, userCount, consoleSid, false, identity);
+            if (result != S_OK) {
+                stopWatching();
+                return FAILED(result) ? result : S_OK;
+            }
             SensitiveBytes request;
             Packet reply;
-            if (!encodeIdentity({sidValue, qualifiedName, providerId}, request)) return E_UNEXPECTED;
-            if (!call(Operation::unlockEligibility, std::move(request), reply, 250) ||
-                reply.result != Result::success) {
+            if (!encodeIdentity(identity, request)) return E_UNEXPECTED;
+            // Capture validates the same locked-console eligibility as enumeration.
+            if (!call(Operation::captureIdentity, std::move(request), reply, 250) || reply.result != Result::success) {
                 stopWatching();
                 return S_OK;
             }
+            if (reply.payload.value.size() != kNonceSize) return E_ACCESSDENIED;
+        } catch (const std::bad_alloc&) {
+            return E_OUTOFMEMORY;
         }
-        if (SUCCEEDED(consoleStatus) && consoleSid == sidValue) {
-            unlock_windows::saved_credential::Identity identity{
-                sidValue, qualifiedName, providerId
-            };
-            unlock_windows::saved_credential::SensitiveBytes request;
-            unlock_windows::saved_credential::Packet reply;
-            if (!unlock_windows::saved_credential::encodeIdentity(identity, request)) {
-                return E_UNEXPECTED;
-            }
-            if (!unlock_windows::saved_credential::call(
-                    unlock_windows::saved_credential::Operation::captureIdentity,
-                    std::move(request), reply, 250
-                )) {
-                return HRESULT_FROM_WIN32(GetLastError());
-            }
-            if (reply.result != unlock_windows::saved_credential::Result::success ||
-                reply.payload.value.size() != unlock_windows::saved_credential::kNonceSize) {
-                return E_ACCESSDENIED;
-            }
-        }
-        if (credential_ == nullptr) {
-            return E_UNEXPECTED;
-        }
-        result = credential_->setUserIdentity(
-            sidValue, qualifiedName, providerId, usageScenario_, consoleSessionId
-        );
+        result = credential_->setUserIdentity(identity.sid, identity.qualifiedUserName, identity.providerId,
+            usageScenario_, consoleSessionId);
         if (SUCCEEDED(result)) {
-            const bool sameUser = previousSession == consoleSessionId &&
-                previousIdentity.sid == sidValue && previousIdentity.qualifiedUserName == qualifiedName &&
-                IsEqualGUID(previousIdentity.providerId, providerId);
+            const bool sameUser = previousSession == consoleSessionId && sameIdentity(previousIdentity, identity);
             if (!sameUser) credential_->resetAttempt();
             hasUserSid_ = true;
-            try {
-                identity_ = {sidValue, qualifiedName, providerId};
-            } catch (const std::bad_alloc&) {
-                hasUserSid_ = false;
-                return E_OUTOFMEMORY;
-            }
-            consoleSessionId_ = SUCCEEDED(consoleStatus) && consoleSid == sidValue
-                ? consoleSessionId : 0xffffffff;
+            identity_ = std::move(identity);
+            consoleSessionId_ = consoleSessionId;
             result = startWatching();
             if (SUCCEEDED(result) && previousOffer && sameUser &&
                 credential_->awaitingApproval() && GetTickCount64() < previousOffer->expiresAt) {

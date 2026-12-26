@@ -9,6 +9,7 @@
 #include "LastUnlock.h"
 #include "EnrollmentStore.h"
 #include "../Bluetooth/SystemBleSession.h"
+#include "../Bluetooth/ChangeNotification.h"
 #include "../Bluetooth/PresenceAuthorization.h"
 #include "../ConsoleSession.h"
 #include "../Setup/SetupIdentity.h"
@@ -32,7 +33,6 @@
 #include <exception>
 #include <memory>
 #include <mutex>
-#include <condition_variable>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -390,13 +390,12 @@ public:
             gHandler = nullptr;
         }
         { std::lock_guard lock(mutex_); stopping_ = true; if (task_) task_->cancelled = true; }
-        wake_.notify_all();
+        wake_->notify();
         if (worker_.joinable()) worker_.join();
     }
 
     void notifyStateChange() noexcept {
-        stateChanged_ = true;
-        wake_.notify_one();
+        wake_->notify();
         // Power/session notifications have already updated the authoritative
         // wake-ticket state. Waking LogonUI cannot create or consume a ticket.
         credentialWake_.signal(gObservedConsoleSession.load());
@@ -475,16 +474,6 @@ public:
                 response.result = Result::success;
                 return response;
             }
-            if (request.operation == Operation::unlockEligibility) {
-                Identity identity;
-                if (!client.logonUi || !console.locked ||
-                    !decodeIdentity(request.payload.value.data(), request.payload.value.size(), identity) ||
-                    identity.sid != console.sid) return response;
-                const auto stored = vault_.storedIdentity();
-                if (stored && !sameIdentity(*stored, identity)) return response;
-                response.result = Result::success;
-                return response;
-            }
             if (request.operation == Operation::bindingStatus) {
                 if (client.logonUi || console.locked || client.userSid != console.sid ||
                     !request.payload.value.empty() || !verifiedManagementIdentity(console)) return response;
@@ -506,7 +495,7 @@ public:
                     enrollmentStore_.remove();
                     clearUnlockHistory();
                     ++gConnectionGeneration;
-                    wake_.notify_one();
+                    wake_->notify();
                     response.result = Result::success;
                     return response;
                 }
@@ -526,7 +515,7 @@ public:
                             !verifiedManagementIdentity(console)) fail("Threshold cancelled or binding/account changed before commit");
                     });
                     ++gConnectionGeneration;
-                    wake_.notify_one();
+                    wake_->notify();
                     response.result = Result::success;
                     return response;
                 }
@@ -559,97 +548,53 @@ public:
                 response.result = Result::success;
                 return response;
             }
-            if (request.operation == Operation::beginVerification ||
-                request.operation == Operation::beginAutomaticVerification) {
-                if (!client.logonUi || !console.locked) return response;
-                const bool automatic = request.operation == Operation::beginAutomaticVerification;
-                if (automatic && !gAutomaticUnlock.eligible(automaticUnlockEnabled(), console.locked))
-                    return response;
+            const auto op = request.operation;
+            const bool poll = op == Operation::pollApproval || op == Operation::pollAutomaticApproval;
+            if (poll || op == Operation::verificationStatus || op == Operation::takeAutoSubmitOffer ||
+                op == Operation::beginVerification || op == Operation::beginAutomaticVerification ||
+                op == Operation::captureIdentity || op == Operation::unlockEligibility) {
                 Identity identity;
-                if (!decodeIdentity(request.payload.value.data(), request.payload.value.size(), identity) ||
+                if (!client.logonUi || !console.locked ||
+                    !decodeIdentity(request.payload.value.data(), request.payload.value.size(), identity) ||
                     identity.sid != console.sid) return response;
-                std::wstring targetSid;
-                const auto original = bindingSummary();
-                if (FAILED(unlock::components::readSetupTargetSid(targetSid))) return response;
-                const auto stored = vault_.storedIdentity();
-                if (identity.sid != targetSid ||
-                    (original.state == unlock_windows::system_ble::BindingState::bound &&
-                        original.record.accountSid != identity.sid) ||
-                    (stored && !sameIdentity(*stored, identity))) {
-                    setText(response.payload, "Configured for another account. Sign in with your PIN or password.");
-                    return response;
-                }
-                if (!stored && original.state != unlock_windows::system_ble::BindingState::bound) {
-                    setText(response.payload, "Setup incomplete. Sign in with your PIN or password, then complete setup in the app.");
-                    return response;
-                }
-                if (!stored) {
-                    setText(response.payload, "No saved password. Sign in with your PIN or password, then save your password in the app.");
-                    return response;
-                }
-                if (original.state != unlock_windows::system_ble::BindingState::bound) {
-                    setText(response.payload, "No iPhone bound. Sign in with your PIN or password, then bind your iPhone in the app.");
-                    return response;
-                }
-                if (task_) { response.result = Result::busy; setText(response.payload, "Bluetooth verification is still finishing. Try again."); return response; }
-                // Consume before BLE starts; failure never loops or extends the deadline.
-                // Manual verification also consumes this screen activation to avoid
-                // an automatic retry after an explicit Unlock attempt.
-                const auto lidEpoch = automatic ? std::optional{gAutomaticUnlock.lidEpoch()} : std::nullopt;
-                if (!gAutomaticUnlock.consume(automatic, automaticUnlockEnabled(), console.locked)) return response;
-                // A wake can now start verification before the first status
-                // query. Make the event available before publishing the task.
-                if (automatic) credentialWake_.prepare(console.session);
-                queueTask(identity, console, {original, original.record}, false, lidEpoch);
-                if (!encodeAuthenticationStatus(authenticationStatus_, response.payload)) fail("authentication status encoding failed");
-                response.result = Result::success;
-                return response;
-            }
-            if (request.operation == Operation::verificationStatus) {
-                if (!client.logonUi || !console.locked) return response;
-                Identity identity;
-                if (!decodeIdentity(request.payload.value.data(), request.payload.value.size(), identity) ||
-                    identity.sid != console.sid) return response;
-                credentialWake_.prepare(console.session);
-                if (authenticationIdentity_ && sameIdentity(identity, *authenticationIdentity_)) {
-                    if (!encodeAuthenticationStatus(authenticationStatus_, response.payload)) fail("authentication status encoding failed");
-                } else if (!encodeAuthenticationStatus({}, response.payload)) fail("idle status encoding failed");
-                response.result = Result::success;
-                return response;
-            }
-            if (request.operation == Operation::captureIdentity) {
-                if (!client.logonUi || !console.locked) return response;
-                Identity identity;
-                if (!decodeIdentity(request.payload.value.data(), request.payload.value.size(), identity) ||
-                    identity.sid != console.sid) return response;
-                std::wstring targetSid;
-                if (FAILED(unlock::components::readSetupTargetSid(targetSid)) || identity.sid != targetSid)
-                    return response;
-                provisioning_ = ProvisioningIdentity{identity, console.session, gIdentityGeneration.load(), console.logonId};
-                const ULONGLONG now = GetTickCount64();
-                const bool reuseAuthorizedNonce = grant_ &&
-                    grant_->session == console.session &&
-                    sameIdentity(grant_->identity, identity) &&
-                    grant_->consoleGeneration == gConsoleGeneration.load() &&
-                    now < grant_->expiresAt;
-                if (!snapshot_ || snapshot_->session != console.session ||
-                    !sameIdentity(snapshot_->identity, identity) || now >= snapshot_->expiresAt) {
-                    snapshot_ = Snapshot{identity, console.session, now + kSnapshotLifetimeMs, {}};
-                    if (reuseAuthorizedNonce) {
-                        snapshot_->nonce = grant_->nonce;
-                    } else {
-                        if (BCryptGenRandom(nullptr, snapshot_->nonce.data(), kNonceSize,
-                                BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0) {
-                            snapshot_.reset();
-                            fail("saved credential snapshot RNG failed");
-                        }
-                        grant_.reset();
+                if (op == Operation::captureIdentity || op == Operation::unlockEligibility) {
+                    const auto stored = vault_.storedIdentity();
+                    if (stored && !sameIdentity(*stored, identity)) return response;
+                    if (op == Operation::captureIdentity) {
+                        if (!captureIdentity(console, identity)) return response;
+                        response.payload.value.assign(snapshot_->nonce.begin(), snapshot_->nonce.end());
                     }
-                } else {
-                    snapshot_->expiresAt = now + kSnapshotLifetimeMs;
-                    if (reuseAuthorizedNonce) snapshot_->nonce = grant_->nonce;
+                    response.result = Result::success;
+                    return response;
                 }
-                response.payload.value.assign(snapshot_->nonce.begin(), snapshot_->nonce.end());
+                if (op == Operation::beginVerification || op == Operation::beginAutomaticVerification) {
+                    response.result = beginVerification(console, identity, op == Operation::beginAutomaticVerification, response.payload);
+                    if (response.result == Result::success && !encodeAuthenticationStatus(authenticationStatus_, response.payload))
+                        fail("authentication status encoding failed");
+                    return response;
+                }
+
+                // Inspect the current grant, ticket and status under one lock.
+                // A rejected wake still returns the manual request's current status.
+                if (op != Operation::takeAutoSubmitOffer) credentialWake_.prepare(console.session);
+                auto kind = ApprovalReply::status;
+                if (poll) response.payload.value.reserve(1 + kAuthenticationStatusSize);
+                if ((poll || op == Operation::takeAutoSubmitOffer) && currentGrant(console, identity) &&
+                    !grant_->autoSubmitOffered && bindingMatches()) {
+                    if (!encodeAutoSubmitOffer({grant_->nonce, grant_->expiresAt}, response.payload))
+                        fail("automatic submission offer encoding failed");
+                    grant_->autoSubmitOffered = true;
+                    kind = ApprovalReply::offer;
+                } else if (op != Operation::takeAutoSubmitOffer) {
+                    if (op == Operation::pollAutomaticApproval && !task_ &&
+                        beginVerification(console, identity, true, response.payload) == Result::success)
+                        kind = ApprovalReply::automaticStarted;
+                    const AuthenticationStatus idle;
+                    const bool current = authenticationIdentity_ && sameIdentity(identity, *authenticationIdentity_);
+                    if (!encodeAuthenticationStatus(current ? authenticationStatus_ : idle, response.payload))
+                        fail("authentication status encoding failed");
+                }
+                if (poll) response.payload.value.insert(response.payload.value.begin(), static_cast<std::uint8_t>(kind));
             } else if (request.operation == Operation::credentialSummary) {
                 if (console.locked || client.userSid != console.sid || !request.payload.value.empty() ||
                     !verifiedManagementIdentity(console)) return response;
@@ -683,7 +628,7 @@ public:
                 unlockHistory_.cancelPending();
                 unlockProcess_ = Handle{};
                 ++gConnectionGeneration;
-                wake_.notify_one();
+                wake_->notify();
                 grant_.reset();
                 rejectTask(AuthenticationFailure::bindingChanged);
             } else if (request.operation == Operation::clearCredential) {
@@ -691,7 +636,7 @@ public:
                 vault_.clear();
                 clearUnlockHistory();
                 ++gConnectionGeneration;
-                wake_.notify_one();
+                wake_->notify();
                 grant_.reset();
                 rejectTask(AuthenticationFailure::bindingChanged);
             } else if (request.operation == Operation::clearForRemoval) {
@@ -704,23 +649,9 @@ public:
                 rejectTask(AuthenticationFailure::bindingChanged);
                 removing_ = true;
                 ++gConnectionGeneration;
-                wake_.notify_one();
-            } else if (request.operation == Operation::takeAutoSubmitOffer) {
-                if (!client.logonUi || !console.locked) return response;
-                Identity identity;
-                if (!decodeIdentity(request.payload.value.data(), request.payload.value.size(), identity) ||
-                    identity.sid != console.sid) return response;
-                if (grant_ && !grant_->autoSubmitOffered &&
-                    grant_->session == console.session && GetTickCount64() < grant_->expiresAt &&
-                    grant_->consoleGeneration == gConsoleGeneration.load() &&
-                    sameIdentity(identity, grant_->identity) && bindingMatches()) {
-                    grant_->autoSubmitOffered = true;
-                    if (!encodeAutoSubmitOffer({grant_->nonce, grant_->expiresAt}, response.payload)) {
-                        fail("automatic submission offer encoding failed");
-                    }
-                }
+                wake_->notify();
             } else if (request.operation == Operation::claimCredential) {
-                if (!client.logonUi || !console.locked || !grant_ ||
+                if (!client.logonUi || !console.locked || !grant_ || !grant_->autoSubmitOffered ||
                     grant_->session != console.session || GetTickCount64() >= grant_->expiresAt ||
                     grant_->consoleGeneration != gConsoleGeneration.load()) return response;
                 Identity identity;
@@ -731,6 +662,8 @@ public:
                         request.payload.value.size() - kNonceSize,
                         grant_->nonce.data(), kNonceSize) != 0 ||
                     identity.sid != console.sid || !sameIdentity(identity, grant_->identity)) return response;
+                if (!captureIdentity(console, identity) || !currentGrant(console, identity) ||
+                    snapshot_->nonce != grant_->nonce) return response;
                 ULONG currentPipePid = 0;
                 if (!GetNamedPipeClientProcessId(pipe, &currentPipePid) ||
                     currentPipePid != client.pid ||
@@ -749,7 +682,7 @@ public:
                 UnlockContext context{identity, console.session, console.logonId, task_->change.candidate,
                     gUnlockHistoryGeneration.load(), task_->identityGeneration};
                 if (!grant_->authorization.consume(contextMatches, evidence, task_->started,
-                    GetTickCount64(), task_->deadline, task_->change.candidate.threshold)) {
+                    GetTickCount64(), grant_->expiresAt, task_->change.candidate.threshold)) {
                     rejectTask(AuthenticationFailure::evidenceExpired);
                     return response;
                 }
@@ -760,7 +693,7 @@ public:
                     logAuthentication();
                 }
                 task_->cancelled = true;
-                wake_.notify_one();
+                wake_->notify();
                 response.payload = vault_.release(identity);
                 unlockProcess_ = std::move(client.process);
                 unlockHistory_.beginClaim(std::move(context), claimedNonce, client.pid, evidence.proximity.rssi);
@@ -782,6 +715,73 @@ public:
     }
 
 private:
+    Result beginVerification(const Console& console, const Identity& identity, bool automatic, SensitiveBytes& message) {
+        if (automatic && !gAutomaticUnlock.eligible(automaticUnlockEnabled(), console.locked))
+            return Result::rejected;
+        std::wstring targetSid;
+        const auto original = bindingSummary();
+        if (FAILED(unlock::components::readSetupTargetSid(targetSid))) return Result::rejected;
+        const auto stored = vault_.storedIdentity();
+        if (identity.sid != targetSid ||
+            (original.state == unlock_windows::system_ble::BindingState::bound &&
+                original.record.accountSid != identity.sid) ||
+            (stored && !sameIdentity(*stored, identity))) {
+            setText(message, "Configured for another account. Sign in with your PIN or password.");
+            return Result::rejected;
+        }
+        if (!stored && original.state != unlock_windows::system_ble::BindingState::bound) {
+            setText(message, "Setup incomplete. Sign in with your PIN or password, then complete setup in the app.");
+            return Result::rejected;
+        }
+        if (!stored) {
+            setText(message, "No saved password. Sign in with your PIN or password, then save your password in the app.");
+            return Result::rejected;
+        }
+        if (original.state != unlock_windows::system_ble::BindingState::bound) {
+            setText(message, "No iPhone bound. Sign in with your PIN or password, then bind your iPhone in the app.");
+            return Result::rejected;
+        }
+        if (task_) {
+            setText(message, "Bluetooth verification is still finishing. Try again.");
+            return Result::busy;
+        }
+        // Consume before BLE starts; failure never loops or extends the deadline.
+        // Manual verification also consumes this screen activation to avoid
+        // an automatic retry after an explicit Unlock attempt.
+        const auto lidEpoch = automatic ? std::optional{gAutomaticUnlock.lidEpoch()} : std::nullopt;
+        if (!gAutomaticUnlock.consume(automatic, automaticUnlockEnabled(), console.locked)) return Result::rejected;
+        if (automatic) credentialWake_.prepare(console.session);
+        queueTask(identity, console, {original, original.record}, false, lidEpoch);
+        return Result::success;
+    }
+
+    bool currentGrant(const Console& console, const Identity& identity) const {
+        return grant_ && grant_->session == console.session && sameIdentity(grant_->identity, identity) &&
+            grant_->consoleGeneration == gConsoleGeneration.load() && GetTickCount64() < grant_->expiresAt;
+    }
+
+    bool captureIdentity(const Console& console, const Identity& identity) {
+        std::wstring targetSid;
+        if (FAILED(unlock::components::readSetupTargetSid(targetSid)) || identity.sid != targetSid)
+            return false;
+        provisioning_ = ProvisioningIdentity{identity, console.session, gIdentityGeneration.load(), console.logonId};
+        const ULONGLONG now = GetTickCount64();
+        if (currentGrant(console, identity)) {
+            snapshot_ = Snapshot{identity, console.session, now + kSnapshotLifetimeMs, grant_->nonce};
+        } else if (snapshot_ && snapshot_->session == console.session &&
+                   sameIdentity(snapshot_->identity, identity) && now < snapshot_->expiresAt) {
+            snapshot_->expiresAt = now + kSnapshotLifetimeMs;
+        } else {
+            snapshot_ = Snapshot{identity, console.session, now + kSnapshotLifetimeMs, {}};
+            if (BCryptGenRandom(nullptr, snapshot_->nonce.data(), kNonceSize, BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0) {
+                snapshot_.reset();
+                fail("saved credential snapshot RNG failed");
+            }
+            grant_.reset();
+        }
+        return true;
+    }
+
     void clearUnlockHistory() {
         unlockHistory_.clear();
         unlockProcess_ = Handle{};
@@ -856,7 +856,7 @@ private:
         grant_.reset();
         if (!task_) return;
         task_->cancelled = true;
-        wake_.notify_one();
+        wake_->notify();
         auto& status = task_->binding ? managementStatus_ : authenticationStatus_;
         if (status.stage == AuthenticationStage::consumed || status.stage == AuthenticationStage::completed) return;
         status.stage = AuthenticationStage::failed;
@@ -926,7 +926,7 @@ private:
         grant_.reset();
         unlockHistory_.cancelPending();
         unlockProcess_ = Handle{};
-        wake_.notify_one();
+        wake_->notify();
         // The manual UI thread has started verification; its independent
         // approval watcher might still be on an idle timer.
         if (!binding && !automaticLidEpoch) credentialWake_.signal(console.session);
@@ -960,6 +960,7 @@ private:
                     " request=" + task_->requestId + " " + message : "BLE connection " + message);
             };
             for (;;) {
+                const auto observed = wake_->generation();
                 std::shared_ptr<BleTask> task;
                 bool stopping;
                 {
@@ -1012,7 +1013,7 @@ private:
                             backgroundError.clear();
                         }
                         if (desired && !retained && !preparation.failed()) {
-                            retained = std::make_shared<unlock_windows::system_ble::Session>(desired->bleId, report);
+                            retained = std::make_shared<unlock_windows::system_ble::Session>(desired->bleId, report, wake_);
                             { std::lock_guard lock(mutex_); diagnosticSid_ = desired->accountSid; }
                             report("Maintain selected phone after native sign-in; no authorization created");
                         }
@@ -1072,10 +1073,8 @@ private:
                         preparation.fail();
                         if (error != backgroundError) { report("Preparation unavailable: " + error); backgroundError = error; }
                     }
-                    std::unique_lock lock(mutex_);
-                    wake_.wait_for(lock, std::chrono::seconds(1), [&] {
-                        return stopping_ || gStopping || task_ || stateChanged_.exchange(false);
-                    });
+                    // Recheck immediately on connection/service changes, even during preparation.
+                    wake_->wait(observed, std::chrono::seconds(1));
                     continue;
                 }
                 std::shared_ptr<unlock_windows::system_ble::Session> connection;
@@ -1092,7 +1091,7 @@ private:
                         retainedBinding = task->change.candidate;
                         retainedConsole = Console{task->session, task->identity.sid, !task->binding, task->logonId};
                         retainedGeneration = gConnectionGeneration.load();
-                        retained = std::make_shared<unlock_windows::system_ble::Session>(retainedBinding->bleId, report);
+                        retained = std::make_shared<unlock_windows::system_ble::Session>(retainedBinding->bleId, report, wake_);
                     }
                     connection = retained;
                     const auto connectionGeneration = retainedGeneration;
@@ -1162,12 +1161,10 @@ private:
                         // Approval just validated this context. Let the offer
                         // and claim IPC run before the next periodic refresh.
                         // Both IPC paths still run expireRequest synchronously.
-                        {
-                            std::unique_lock lock(mutex_);
-                            if (task->cancelled || gStopping) break;
-                            wake_.wait_for(lock, std::chrono::milliseconds(20));
-                            if (task->cancelled || gStopping) break;
-                        }
+                        const auto beforeWait = wake_->generation();
+                        if (task->cancelled || gStopping) break;
+                        wake_->wait(beforeWait);
+                        if (task->cancelled || gStopping) break;
                         connection->refresh();
                         sampler->updateTarget(connection->target());
                         std::lock_guard lock(mutex_);
@@ -1291,8 +1288,8 @@ private:
     std::mutex mutex_;
     bool removing_ = false;
     bool stopping_ = false;
-    std::condition_variable wake_;
-    std::atomic_bool stateChanged_{false};
+    using WorkerWake = unlock_windows::system_ble::detail::ChangeNotification;
+    const std::shared_ptr<WorkerWake> wake_ = std::make_shared<WorkerWake>();
     CredentialWakeSignal credentialWake_;
     std::thread worker_;
 };

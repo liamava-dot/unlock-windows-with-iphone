@@ -54,6 +54,7 @@ struct Session::State final : std::enable_shared_from_this<State> {
     mutable std::mutex reportMutex;
     mutable std::mutex mutex;
     detail::ChangeNotification stateChanged;
+    const std::shared_ptr<detail::ChangeNotification> workerWake;
     CommunicationEvidence proof;
     Failure transportFailure = Failure::none;
     const char* failureDetail = "BLE evidence invalidated";
@@ -79,8 +80,15 @@ struct Session::State final : std::enable_shared_from_this<State> {
         std::atomic<unsigned> addedCount{0};
     } bleWatch;
 
-    State(std::wstring value, std::function<void(const std::string&)> report)
-        : endpointId(std::move(value)), reporter(std::move(report)) {}
+    State(std::wstring value, std::function<void(const std::string&)> report,
+        std::shared_ptr<detail::ChangeNotification> wake)
+        : endpointId(std::move(value)), reporter(std::move(report)), workerWake(std::move(wake)) {}
+
+    // Callbacks may outlive the worker. Only share the notification, never the handler.
+    void notifyTransportChange() {
+        stateChanged.notify();
+        if (workerWake) workerWake->notify();
+    }
 
     void beginRequest(std::uint64_t at, std::function<bool()> predicate) {
         std::lock_guard lock(mutex);
@@ -105,7 +113,7 @@ struct Session::State final : std::enable_shared_from_this<State> {
             transportFailure = reason;
             failureDetail = detail;
             if (requestActive && proof.failure == Failure::none) proof.failure = reason;
-            stateChanged.notify();
+            notifyTransportChange();
         }
     }
 
@@ -249,7 +257,7 @@ struct Session::State final : std::enable_shared_from_this<State> {
                         }
                         self->connected = status == BluetoothConnectionStatus::Connected;
                     }
-                    self->stateChanged.notify();
+                    self->notifyTransportChange();
                     self->report("BLE connectionStatus=" + std::to_string(static_cast<int>(status)));
                 } catch (...) { self->invalidate(Failure::connectionLost); }
             }
@@ -266,6 +274,7 @@ struct Session::State final : std::enable_shared_from_this<State> {
                             self->failureDetail = "GATT services changed after protected verification became stable";
                         }
                     }
+                    self->notifyTransportChange();
                     self->report("GATT services changed; service structure invalidated");
                 } catch (...) { self->invalidate(Failure::protectedOperationFailed, "GATT services changed callback failed"); }
             }
@@ -281,7 +290,7 @@ struct Session::State final : std::enable_shared_from_this<State> {
                             if (self->requestActive && self->connected) self->proof.failure = Failure::connectionLost;
                         }
                     }
-                    self->stateChanged.notify();
+                    self->notifyTransportChange();
                     self->report("GATT sessionStatus=" + std::to_string(static_cast<int>(status)) +
                         "; error=" + std::to_string(static_cast<int>(args.Error())));
                 } catch (...) { self->invalidate(Failure::connectionLost, "GATT session status callback failed"); }
@@ -543,8 +552,9 @@ struct Session::State final : std::enable_shared_from_this<State> {
     }
 };
 
-Session::Session(std::wstring endpointId, std::function<void(const std::string&)> report)
-    : state_(std::make_shared<State>(std::move(endpointId), std::move(report))) {}
+Session::Session(std::wstring endpointId, std::function<void(const std::string&)> report,
+    std::shared_ptr<detail::ChangeNotification> workerWake)
+    : state_(std::make_shared<State>(std::move(endpointId), std::move(report), std::move(workerWake))) {}
 Session::~Session() {
     try { state_->close(); }
     catch (...) { OutputDebugStringW(L"System BLE cleanup failed\n"); }

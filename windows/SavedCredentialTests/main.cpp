@@ -217,7 +217,8 @@ void testAuthenticationOperationPackets() {
     for (const std::uint16_t operation : {std::uint16_t{12}, std::uint16_t{6},
             std::uint16_t{9}, std::uint16_t{13}, std::uint16_t{14}, std::uint16_t{15},
             std::uint16_t{16}, std::uint16_t{17}, std::uint16_t{18}, std::uint16_t{19}, std::uint16_t{20}, std::uint16_t{26},
-            std::uint16_t{27}, std::uint16_t{28}, std::uint16_t{29}, std::uint16_t{0}, std::uint16_t{65535}}) {
+            std::uint16_t{27}, std::uint16_t{28}, std::uint16_t{29}, std::uint16_t{30}, std::uint16_t{31},
+            std::uint16_t{32}, std::uint16_t{0}, std::uint16_t{65535}}) {
         PipePair pipe;
         Packet outbound;
         outbound.operation = static_cast<Operation>(operation);
@@ -227,7 +228,7 @@ void testAuthenticationOperationPackets() {
         Packet inbound;
         const bool accepted = readPacket(pipe.server.get(), inbound, context);
         const DWORD error = GetLastError();
-        const bool known = operation == 9 || operation == 12 || operation == 15 || operation == 16 || (operation >= 18 && operation <= 29);
+        const bool known = operation == 9 || operation == 12 || operation == 15 || operation == 16 || (operation >= 18 && operation <= 31);
         require(isKnownOperation(operation) == known, "operation whitelist rejected new operation or accepted unknown operation");
         require(accepted == known, "packet parser must accept authentication operations and reject unknown operations");
         if (accepted) {
@@ -569,7 +570,8 @@ void testPresenceContracts() {
     require(kProtocolVersion == 3, "only IPC v3 is supported");
     for (const auto unknown : {10, 11, 13, 14, 17}) require(!isKnownOperation(static_cast<std::uint16_t>(unknown)), "unsupported operation must reject");
     for (auto operation : {Operation::claimCredential, Operation::beginVerification, Operation::takeAutoSubmitOffer,
-            Operation::captureIdentity, Operation::captureProvisioningIdentity, Operation::verificationStatus})
+            Operation::captureIdentity, Operation::captureProvisioningIdentity, Operation::verificationStatus,
+            Operation::pollApproval, Operation::pollAutomaticApproval})
         require(requiresLogonUi(operation), "desktop must not reach LogonUI operations");
     require(!requiresLogonUi(Operation::bindingStatus), "non-sensitive binding status must remain separate");
     BindingRecord record{L"S-1-5-21-1-2-3-1001", L"classic-id", L"ble-id",
@@ -651,6 +653,10 @@ void testPresenceContracts() {
     require(!decodeBindingSummary(bytes.value.data(), bytes.value.size(), invalidSummary), "invalid binding state must not decode");
     AuthenticationStatus status{"01234567-89ab-cdef-0123-456789abcdef", AuthenticationStage::verifying, AuthenticationFailure::none, 30'000};
     AuthenticationStatus parsed;
+    require(encodeAuthenticationStatus({}, bytes) && decodeAuthenticationStatus(bytes.value.data(), bytes.value.size(), parsed),
+        "empty status must round trip");
+    bytes.value.back() = 1;
+    require(!decodeAuthenticationStatus(bytes.value.data(), bytes.value.size(), parsed), "nonzero idle padding must fail");
     require(encodeAuthenticationStatus(status, bytes) && decodeAuthenticationStatus(bytes.value.data(), bytes.value.size(), parsed) &&
         parsed.requestId == status.requestId && parsed.deadline == status.deadline && parsed.stage == status.stage, "request status must round trip");
     bytes.value[1] = 255;
@@ -1251,7 +1257,8 @@ void testChangeNotification() {
     const auto before = change.generation();
     change.notify();
     require(change.generation() != before, "notification must preserve an intervening change");
-    change.wait(before);
+    change.wait(before, std::chrono::seconds(1));
+    require(change.generation() == before + 1, "an idle worker must see a change even if notified before waiting");
     const auto current = change.generation();
     change.wait(current);
     require(change.generation() == current, "heartbeat cannot create a change");

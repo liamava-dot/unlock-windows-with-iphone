@@ -232,6 +232,7 @@ bool encodeIdentity(const Identity& identity, SensitiveBytes& output) {
     const auto sidLength = static_cast<std::uint16_t>(identity.sid.size());
     const auto nameLength = static_cast<std::uint16_t>(identity.qualifiedUserName.size());
     output.clear();
+    output.value.reserve(4 + sizeof(GUID) + (identity.sid.size() + identity.qualifiedUserName.size()) * sizeof(wchar_t));
     append(output, &sidLength, sizeof(sidLength));
     append(output, &nameLength, sizeof(nameLength));
     append(output, &identity.providerId, sizeof(GUID));
@@ -678,8 +679,7 @@ const wchar_t* authenticationStatusText(const AuthenticationStatus& status) noex
     default: return UNLOCK_PRODUCT_DISPLAY_NAME;
     }
 }
-bool encodeAuthenticationStatus(const AuthenticationStatus& status, SensitiveBytes& output) {
-    output.clear();
+static bool validAuthenticationStatus(const AuthenticationStatus& status) {
     if (status.stage > AuthenticationStage::completed || status.failure > AuthenticationFailure::internalError ||
         (status.stage == AuthenticationStage::idle ? !status.requestId.empty() : status.requestId.size() != 36) ||
         (status.stage == AuthenticationStage::idle ? status.deadline != 0 : status.deadline == 0) ||
@@ -689,6 +689,13 @@ bool encodeAuthenticationStatus(const AuthenticationStatus& status, SensitiveByt
         const bool separator = index == 8 || index == 13 || index == 18 || index == 23;
         if (separator ? ch != '-' : !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) return false;
     }
+    return true;
+}
+
+bool encodeAuthenticationStatus(const AuthenticationStatus& status, SensitiveBytes& output) {
+    output.clear();
+    if (!validAuthenticationStatus(status)) return false;
+    output.value.reserve(kAuthenticationStatusSize);
     const std::array<std::uint8_t, 4> fields{1, static_cast<std::uint8_t>(status.stage),
         static_cast<std::uint8_t>(status.failure), static_cast<std::uint8_t>(status.requestId.size())};
     append(output, fields.data(), fields.size());
@@ -700,15 +707,15 @@ bool encodeAuthenticationStatus(const AuthenticationStatus& status, SensitiveByt
 }
 
 bool decodeAuthenticationStatus(const std::uint8_t* data, const std::size_t size, AuthenticationStatus& output) {
-    if (data == nullptr || size != 48 || data[0] != 1 || (data[3] != 0 && data[3] != 36)) return false;
+    if (data == nullptr || size != kAuthenticationStatusSize || data[0] != 1 || (data[3] != 0 && data[3] != 36)) return false;
     AuthenticationStatus decoded;
     decoded.stage = static_cast<AuthenticationStage>(data[1]);
     decoded.failure = static_cast<AuthenticationFailure>(data[2]);
     std::memcpy(&decoded.deadline, data + 4, sizeof(decoded.deadline));
     decoded.requestId.assign(reinterpret_cast<const char*>(data + 12), data[3]);
-    SensitiveBytes canonical;
-    if (!encodeAuthenticationStatus(decoded, canonical) ||
-        !std::equal(canonical.value.begin(), canonical.value.end(), data)) return false;
+    if (!validAuthenticationStatus(decoded)) return false;
+    if (decoded.requestId.empty() && !std::all_of(data + 12, data + size, [](std::uint8_t byte) { return byte == 0; }))
+        return false;
     output = std::move(decoded);
     return true;
 }

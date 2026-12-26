@@ -22,6 +22,7 @@ inline constexpr std::size_t kMaxPacket = 16 * 1024;
 inline constexpr std::size_t kMaxPasswordChars = 1024;
 inline constexpr std::size_t kMaxQualifiedUserNameChars = 1024;
 inline constexpr std::size_t kNonceSize = 16;
+inline constexpr std::size_t kAuthenticationStatusSize = 48;
 inline constexpr std::uint16_t kProtocolVersion = 3;
 inline constexpr DWORD kPipeTransferLifetimeMs = 2000;
 inline constexpr wchar_t kBindingCancelPrefix[] = L"Global\\UnlockWindowsWithIPhone-Pairing-";
@@ -43,6 +44,7 @@ enum class Operation : std::uint16_t {
     bindingStatus = 20, beginBinding = 21, removeBinding = 22, saveThreshold = 23,
     cancelVerification = 24, bindingTaskStatus = 25, serviceDiagnostics = 26,
     reportUnlockResult = 27, lastUnlockStatus = 28, beginAutomaticVerification = 29,
+    pollApproval = 30, pollAutomaticApproval = 31,
 };
 
 inline constexpr bool isKnownOperation(const std::uint16_t value) noexcept {
@@ -56,6 +58,8 @@ inline constexpr bool isKnownOperation(const std::uint16_t value) noexcept {
     case Operation::clearForRemoval:
     case Operation::beginVerification:
     case Operation::beginAutomaticVerification:
+    case Operation::pollApproval:
+    case Operation::pollAutomaticApproval:
     case Operation::takeAutoSubmitOffer:
     case Operation::verificationStatus:
     case Operation::unlockEligibility:
@@ -76,6 +80,9 @@ inline constexpr bool isKnownOperation(const std::uint16_t value) noexcept {
     }
 }
 
+// A poll returns exactly one tagged status or a one-time offer.
+enum class ApprovalReply : std::uint8_t { status = 1, automaticStarted = 2, offer = 3 };
+
 enum class Result : std::uint32_t {
     success = 0,
     rejected = 1,
@@ -91,6 +98,8 @@ inline constexpr bool requiresLogonUi(Operation operation) noexcept {
     case Operation::claimCredential:
     case Operation::beginVerification:
     case Operation::beginAutomaticVerification:
+    case Operation::pollApproval:
+    case Operation::pollAutomaticApproval:
     case Operation::verificationStatus:
     case Operation::unlockEligibility:
     case Operation::takeAutoSubmitOffer:

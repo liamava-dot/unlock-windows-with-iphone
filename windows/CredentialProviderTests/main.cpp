@@ -345,59 +345,63 @@ void testApprovalRounds() {
     using namespace unlock_windows::saved_credential;
     using namespace unlock_windows::credential_provider;
     using Stage = AuthenticationStage;
-    using Op = Operation;
-    const auto runRound = [](Stage previous, bool enabled, bool ticket, Stage current, bool available,
-                             std::initializer_list<Op> expected) {
+    using Kind = ApprovalReply;
+    const auto run = [](bool enabled, Kind kind, Stage stage, bool valid = true) {
         ApprovalRound round;
-        auto next = expected.begin();
-        const auto result = pollApproval(previous, enabled, [&](Op op, Packet& reply) -> HRESULT {
-            require(next != expected.end() && *next++ == op, "unexpected approval IPC");
-            if (op == Op::takeAutoSubmitOffer) {
-                if (available) require(encodeAutoSubmitOffer({{}, 101}, reply.payload), "offer fixture");
-            } else if (op == Op::beginAutomaticVerification && !ticket) {
-                reply.result = Result::rejected;
+        int calls = 0;
+        const auto hr = pollApproval(enabled, [&](Operation operation, Packet& reply) -> HRESULT {
+            ++calls;
+            require(operation == (enabled ? Operation::pollAutomaticApproval : Operation::pollApproval),
+                "manual polls cannot ask to begin automatic verification");
+            if (kind == Kind::offer) {
+                require(encodeAutoSubmitOffer({{}, 101}, reply.payload), "offer fixture");
             } else {
                 AuthenticationStatus status;
-                status.stage = op == Op::beginAutomaticVerification ? Stage::verifying : current;
-                if (status.stage != Stage::idle) {
+                status.stage = stage;
+                if (stage != Stage::idle) {
                     status.requestId = "12345678-1234-1234-1234-123456789abc";
                     status.deadline = 200;
                 }
+                if (stage == Stage::failed) status.failure = AuthenticationFailure::expired;
                 require(encodeAuthenticationStatus(status, reply.payload), "status fixture");
             }
+            reply.payload.value.insert(reply.payload.value.begin(), static_cast<std::uint8_t>(kind));
             return S_OK;
         }, round);
-        require(SUCCEEDED(result) && next == expected.end(), "approval IPC count mismatch");
+        require(calls == 1 && SUCCEEDED(hr) == valid, "each approval round must use exactly one verified request");
+        if (!valid) require(!round.status && !round.offer && !round.automaticStarted, "unexpected reply authorized a request");
         return round;
     };
-    for (auto previous : {Stage::idle, Stage::consumed, Stage::failed, Stage::completed}) {
-        const auto start = runRound(previous, true, true, Stage::idle, false, {Op::beginAutomaticVerification});
-        require(start.automaticStarted && start.status && start.status->stage == Stage::verifying && !start.offer,
-            "only acknowledged wake starts enter waiting without status and offer round trips");
+    const auto start = run(true, Kind::automaticStarted, Stage::verifying);
+    require(start.automaticStarted && start.status && !start.offer && start.pollInterval() == 100, "only an acknowledged wake enters waiting");
+    for (const bool enabled : {false, true}) {
+        for (const auto stage : {Stage::idle, Stage::verifying, Stage::approved, Stage::failed, Stage::consumed, Stage::completed}) {
+            const auto sample = run(enabled, Kind::status, stage);
+            require(!sample.offer && !sample.automaticStarted && sample.status && sample.status->stage == stage,
+                "a status cannot start an attempt or become a one-time offer");
+            const bool active = stage == Stage::verifying || stage == Stage::approved;
+            require(sample.pollInterval() == (active ? 100u : 500u), "approval fallback cadence changed");
+        }
+        const auto offer = run(enabled, Kind::offer, Stage::approved);
+        require(offer.offer && offer.offer->expiresAt == 101 && !offer.automaticStarted && offer.pollInterval() == 100,
+            "fast manual and automatic approvals need no trailing status query");
     }
-    const auto idle = runRound(Stage::idle, false, false, Stage::idle, false, {Op::verificationStatus});
-    require(!idle.automaticStarted && !idle.offer, "manual mode cannot start a wake attempt");
-    const auto denied = runRound(Stage::idle, true, false, Stage::verifying, false,
-        {Op::beginAutomaticVerification, Op::verificationStatus});
-    require(!denied.automaticStarted && denied.stage() == Stage::verifying, "denied wake must preserve a manual attempt");
-    const auto offered = runRound(Stage::verifying, true, false, Stage::approved, true, {Op::takeAutoSubmitOffer});
-    require(offered.offer && offered.offer->expiresAt == 101 && !offered.automaticStarted,
-        "a real offer needs no trailing status round trip");
-    const auto manual = runRound(Stage::idle, false, false, Stage::approved, true,
-        {Op::verificationStatus, Op::takeAutoSubmitOffer});
-    require(manual.offer.has_value(), "fast manual approval must get its offer within the same round");
-    const auto race = runRound(Stage::verifying, true, false, Stage::approved, false,
-        {Op::takeAutoSubmitOffer, Op::verificationStatus});
-    require(!race.offer && race.emptyOffer && approvalNextPollInterval(race.stage(), false, race.emptyOffer) == 0,
-        "an approved status alone cannot become an offer");
-    const auto nextWake = runRound(Stage::approved, true, true, Stage::consumed, false,
-        {Op::takeAutoSubmitOffer, Op::verificationStatus, Op::beginAutomaticVerification});
-    require(nextWake.automaticStarted && !nextWake.offer, "new activation after consumption must not wait on idle polling");
-    ApprovalRound malformed;
-    require(FAILED(pollApproval(Stage::verifying, true, [](Op, Packet& reply) -> HRESULT {
-        reply.payload.value = {1};
+    run(false, Kind::automaticStarted, Stage::verifying, false);
+    run(true, Kind::automaticStarted, Stage::approved, false);
+    run(true, static_cast<Kind>(99), Stage::verifying, false);
+    ApprovalRound round = start;
+    for (const auto size : {0u, 1u, 24u, 26u, 49u}) {
+        require(FAILED(pollApproval(true, [size](Operation, Packet& reply) -> HRESULT {
+            reply.payload.value.assign(size, static_cast<std::uint8_t>(Kind::offer));
+            return S_OK;
+        }, round)) && !round.status && !round.offer && !round.automaticStarted, "invalid offer size must fail closed");
+    }
+    require(FAILED(pollApproval(true, [](Operation, Packet& reply) -> HRESULT {
+        reply.result = Result::rejected;
         return S_OK;
-    }, malformed)) && !malformed.offer && !malformed.automaticStarted, "malformed offer must fail closed");
+    }, round)) && !round.offer, "rejection cannot authorize a submission");
+    require(FAILED(pollApproval(true, [](Operation, Packet&) -> HRESULT { return E_ACCESSDENIED; }, round)) &&
+        !round.offer && round.pollInterval() == 500, "transport failure cannot authorize a submission");
 }
 
 void testAutomaticUnlockEvents() {
@@ -534,24 +538,6 @@ void testCredentialWake() {
 }
 
 void run() {
-    using unlock_windows::credential_provider::approvalPollInterval;
-    using unlock_windows::saved_credential::AuthenticationStage;
-    require(approvalPollInterval(AuthenticationStage::verifying) == 100,
-        "manual and automatic verification should use fast polling");
-    require(approvalPollInterval(AuthenticationStage::approved) == 100,
-        "approval between offer and status queries must keep fast polling until claim");
-    for (const auto stage : {AuthenticationStage::idle, AuthenticationStage::failed,
-        AuthenticationStage::consumed, AuthenticationStage::completed})
-        require(approvalPollInterval(stage) == 500, "inactive requests should return to idle polling");
-    using unlock_windows::credential_provider::approvalNextPollInterval;
-    require(approvalNextPollInterval(AuthenticationStage::approved, false, true) == 0,
-        "approval observed between an empty offer and status query must trigger one immediate requery");
-    require(approvalNextPollInterval(AuthenticationStage::approved, true, true) == 100 &&
-        approvalNextPollInterval(AuthenticationStage::approved, false, false) == 100,
-        "already approved, received offer or failed offer query must not spin");
-    require(approvalNextPollInterval(AuthenticationStage::verifying, false, true) == 100 &&
-        approvalNextPollInterval(AuthenticationStage::idle, false, true) == 500,
-        "other stages keep the normal cadence");
     testApprovalRounds();
     testAutomaticUnlockEvents();
     testCredentialWake();

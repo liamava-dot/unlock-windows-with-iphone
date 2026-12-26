@@ -11,7 +11,7 @@ A session signed in and locked by Windows ARSO during startup is eligible under 
 
 CP captures SID, PrimarySid, original QualifiedUserName and ProviderID from the system user objects. Before requiring an existing console user, it submits the installer-recorded target as a provisioning candidate over a separate operation. Transport failures retry on a cancellable worker for the current LogonUI lifetime; rejection is reported rather than bypassed. This path cannot create an unlock tile, snapshot nonce or approval.
 
-For phone unlocking, CP checks console identity and asks the service for `unlockEligibility`, without inventing account names or falling back to a lone candidate.
+For phone unlocking, CP matches the console SID and PrimarySid. The service checks eligibility during identity capture and checks it again through `unlockEligibility` before exposing a tile.
 
 The tile contains the provider icon, title and **Unlock** action; it does not accept typed passwords or test approvals. Enter / Unlock starts `beginVerification`. Selection and locking alone do not create requests. Initial enumeration has `autoLogon=FALSE`; default tile selection remains controlled by LogonUI.
 
@@ -19,11 +19,11 @@ Manual initiation waits without blocking on BLE. Verification and automatic subm
 
 ## Automatic submission
 
-When idle with automatic unlock enabled, the worker asks the service to begin verification first. An acknowledged start goes straight to the waiting UI. If no ticket is accepted, the worker reads status as in manual mode. An approved manual request can receive its offer in the same round. During verification the worker checks for the one-time offer first and forwards it to the UI without a trailing status call. Its message window calls `CredentialsChanged` on the Advise thread; the next eligible enumeration exposes automatic submission once. `GetSerialization` validates the current captured identity/nonce and offer before claiming the password.
+Each watcher round uses one verified pipe request. The service returns current status, an acknowledged automatic start, or a one-time offer. Only the opt-in poll can consume an eligible wake ticket. The worker forwards an offer to the Advise thread, which calls `CredentialsChanged` for one eligible automatic submission. Status alone never authorizes submission.
 
-After a verified status query or acknowledged automatic start, the watcher can open a per-session SYSTEM-only, non-inherited auto-reset event with wait/read-control access. The service signals it after wake-ticket state changes and verification progress. It carries no data or authorization; it only wakes the original authenticated pipe queries. The service and provider reject any differently owned or accessible object, and missing/broken notifications retain the existing periodic fallback. Cancellation remains the first wait handle.
+The watcher opens an optional per-session SYSTEM-only event after a successful poll. Notifications carry no data and only prompt a fresh poll. Cancellation remains the first wait handle. The fallback interval is 100 ms while verifying or approved and 500 ms otherwise.
 
-The worker waits 100 ms between query rounds while the latest status is verifying or approved, including an acknowledged automatic start. When status first becomes approved after a successful empty offer query, the worker makes one immediate offer query. Approved status otherwise stays on the fast interval. A status reply never authorizes automatic submission. Idle, failed, consumed, completed or unavailable status uses 500 ms. Pipe calls retain their existing timeouts; these intervals are waits between rounds, not guarantees of end-to-end polling frequency.
+`GetSerialization` checks the current console and sends the offer nonce with the claim. The service checks that the offer was issued and captures the identity snapshot again inside the claim. The captured nonce must match the same live grant.
 
 The service rechecks 3-second communication/RSSI evidence and consumes authorization before decrypting the password. CP packs credentials in LogonUI and submits to native Negotiate. MSA uses protected/ID-provider flags; local accounts use `CredProtectW` and a packed `KERB_INTERACTIVE_UNLOCK_LOGON`, with message type selected from the actual `CPUS_LOGON` or `CPUS_UNLOCK_WORKSTATION` scenario and LogonId left for Winlogon. ProviderID selects serialization; the service independently verifies local SAM membership and the console SID. CP does not construct a token or call `LsaLogonUser`. Only native authentication confirms actual unlock.
 

@@ -23,9 +23,9 @@ public:
         changed_.notify_all();
     }
 
-    void wait(std::uint64_t observed) {
+    void wait(std::uint64_t observed, std::chrono::milliseconds timeout = std::chrono::milliseconds(20)) {
         std::unique_lock lock(mutex_);
-        changed_.wait_for(lock, std::chrono::milliseconds(20),
+        changed_.wait_for(lock, timeout,
             [&] { return generation_ != observed; });
     }
 

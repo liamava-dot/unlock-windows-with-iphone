@@ -47,6 +47,7 @@ struct ConnectionTarget final {
 };
 
 namespace detail {
+class ChangeNotification;
 inline Failure communicationStateFailure(const CommunicationEvidence& proof, const ConnectionTarget& current,
     const ConnectionTarget* expected = nullptr) noexcept {
     if (proof.failure != Failure::none) return proof.failure;
@@ -73,7 +74,8 @@ private:
 class Session final {
 public:
     Session(std::wstring endpointId,
-        std::function<void(const std::string&)> report = {});
+        std::function<void(const std::string&)> report = {},
+        std::shared_ptr<detail::ChangeNotification> workerWake = {});
     ~Session();
     Session(const Session&) = delete;
     Session& operator=(const Session&) = delete;
